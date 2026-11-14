@@ -3,6 +3,7 @@
 // 云端：Gitee Contents API（浏览器直连，CORS 已实测放行）
 
 import { extension_settings, getContext } from '../../../extensions.js';
+import { createSelfUpdater } from './self-update.js?b=0.13.67';
 import { eventSource, event_types, saveSettingsDebounced, saveSettings, saveCharacterDebounced, displayPastChats, openCharacterChat, getRequestHeaders, getCharacters, select_selected_character, setCharacterId, reloadCurrentChat, doNewChat, deleteCharacter, chat_metadata, saveMetadata, scrollChatToBottom, settings as stSettings } from '../../../../script.js';
 // 0.12.23 旧版酒馆兼容(1.13/1.14看不到插件的真凶): importCharacterChat/redisplayChat 在1.14未导出/不存在——
 // 顶层命名导入会让模块链接失败、整个插件静默消失。改命名空间导入+运行时探测降级：旧版能加载，功能优雅降级
@@ -43,7 +44,7 @@ try {
 } catch { window.__csSelfFolder = 'st-chat-sync'; }
 
 const extensionName = 'st_chat_sync';
-const PLUGIN_VERSION = '0.13.66'; // ⚠️ 与 manifest.json version 同步升(扩展更新机制靠它), 面板顶部显示供用户自查版本
+const PLUGIN_VERSION = '0.13.67'; // ⚠️ 与 manifest.json version 同步升(扩展更新机制靠它), 面板顶部显示供用户自查版本
 const DEFAULT_SETTINGS = {
     owner: '',
     repo: '',
@@ -7151,7 +7152,7 @@ function __refreshCurRepoLine() {
     const platName = csPlatformName();
     let lastConn = '—';
     try { if (settings.lastConnectAt) { const d = new Date(settings.lastConnectAt); lastConn = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; } } catch { }
-    el.innerHTML = `<b>🌐 仓库槽位：</b>${escapeHtml(platName)} · ${escapeHtml(curRepo)} · 最近连接 ${lastConn}<br><div id="cs_usage" style="opacity:.75;margin-top:5px">📦 云端占用统计中…</div><div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:5px"><b style="color:var(--SmartThemeQuoteColor,#f0a35e)">🟢 插件版本 v${PLUGIN_VERSION}</b><span id="${'cs_upd_slot'}"></span><button id="cs_chk_manual" class="cs-chk-btn" type="button" title="手动检测是否有新版本">检测更新</button></div><label style="display:flex!important;align-items:center;gap:4px;font-size:1em;margin-top:5px;white-space:nowrap;width:auto;cursor:pointer" title="勾选后每次打开/启动插件时自动检查更新, 有新版自动升级并刷新页面"><input type="checkbox" id="cs_auto_upd" style="margin:0;flex:none;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.autoUpdate ? 'checked' : ''}><span>自动更新插件至最新</span></label>`;
+    el.innerHTML = `<b>🌐 仓库槽位：</b>${escapeHtml(platName)} · ${escapeHtml(curRepo)} · 最近连接 ${lastConn}<br><div id="cs_usage" style="opacity:.75;margin-top:5px">📦 云端占用统计中…</div><div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:5px"><b style="color:var(--SmartThemeQuoteColor,#f0a35e)">🟢 插件版本 v${PLUGIN_VERSION}</b><span id="${'cs_upd_slot'}"></span><button id="cs_chk_manual" class="cs-chk-btn" type="button" title="手动检测是否有新版本">检测更新</button></div><label style="display:flex!important;align-items:center;gap:4px;font-size:1em;margin-top:5px;white-space:nowrap;width:auto;cursor:pointer" title="启动时自动更新，聊天或同步结束后刷新页面"><input type="checkbox" id="cs_auto_upd" style="margin:0;flex:none;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.autoUpdate ? 'checked' : ''}><span>自动更新插件至最新</span></label>`;
     const slot2 = document.getElementById('cs_slot2');
     if (slot2) {
         const arr = Array.isArray(settings.connSlots) ? settings.connSlots : [];
@@ -7176,7 +7177,7 @@ function __refreshCurRepoLine() {
     try { if (typeof window.__csSyncBackendRows === 'function') window.__csSyncBackendRows(); } catch { } // CF 行显隐（模块级看不到 wirePanelEvents 里的函数，走 window）
     __fillCloudUsage();
     try {
-        if (typeof window.__csCheckUpdate === 'function') window.__csCheckUpdate();
+        __csPaintUpdateStatus();
         const _ck = document.getElementById('cs_chk_manual');
         if (_ck && !_ck.dataset.bound) {
             _ck.dataset.bound = '1';
@@ -7184,265 +7185,41 @@ function __refreshCurRepoLine() {
         }
     } catch { }
 }
-// ── 自动更新检测 + 一键自更新(走酒馆官方 /api/extensions/update) ──
-const PLUGIN_REPO_RAW = 'https://gitee.com/satosaki/tavern-synchronization-plugin/raw/master/manifest.json';
-function __csCompareVer(a, b) {
-    const pa = String(a).split('.').map(Number);
-    const pb = String(b).split('.').map(Number);
-    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-        const x = pa[i] || 0, y = pb[i] || 0;
-        if (x !== y) return x - y;
-    }
-    return 0;
-}
-const PLUGIN_REPO_MANIFEST_API = 'https://gitee.com/api/v5/repos/satosaki/tavern-synchronization-plugin/contents/manifest.json';
-// 0.13.55 移除 0.12.127 引入的 Gitee 只读令牌：实测该令牌已失效——带 token 请求恒 401(控制台刷红)，
-//   匿名请求 200(2026-10-16 复测)，故改走匿名；若将来匿名被限流，权威源还有 Gitee raw(源⑤，0.12.126 起
-//   与 API 同源同权威) 兜底，不影响"检测到新版"。
-// base64(可含URL-safe/换行) → 文本(TT WebView 下 raw 直链无 CORS 头被拦, 必须走 gitee API contents)
-function __b64ToText(s) {
-    s = String(s).split('\r').join('').split('\n').join(' ').split(' ').join('').split('-').join('+').split('_').join('/');
-    while (s.length % 4) s += '=';
-    const bin = atob(s);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-}
-// 0.12.3: 最近一次检测是否得到"权威"(非CDN)源确认——Gitee/GitHub API(contents接口)不走CDN缓存, raw/jsDelivr可能滞后
-let __csRemoteAuthoritative = false;
-// 版本分级(纯函数, 可单测): newer=有新版 / latest=权威确认最新 / stale=仅CDN源回声, 疑似滞后 / local-higher=本地更高(CDN旧缓存或开发版)
-function __csTriageVer(localVer, remoteVer, authoritative) {
-    const cmp = __csCompareVer(remoteVer, localVer);
-    if (cmp > 0) return 'newer';
-    if (cmp === 0) return authoritative ? 'latest' : 'stale';
-    return 'local-higher';
-}
-// 更新后刷新: 协调刷新(与余温插件最后完成者统一) + 5s watchdog 兜底——即使协调函数在手机上失效/不存在, 也必刷一次
-// (用户反馈: 手机"已是最新但必须手动刷新才生效"→真相是协调reload没触发, 页面一直跑旧代码)
-window.__csDoReload = function () {
-    try { if (typeof window.__kimiCoordReload === 'function') window.__kimiCoordReload(3000); } catch { }
-    setTimeout(() => { if (!window.__csReloadGuard) { window.__csReloadGuard = 1; location.reload(); } }, 5000);
-};
-async function __csFetchRemoteVer() {
-    // 多源取最大版本: 权威 API 在前, raw/CDN 在后(可能有 CDN 缓存旧版);
-    // 「第一个成功即返回」会让缓存旧版被当作最新→误判"本地更高", 故收集所有可达源版本取 max
-    const M = { repo: 'SakiPr1me/st-chat-sync-release', branch: 'main' };
-    const sv = String(settings.server || '');
-    const sources = [
-        PLUGIN_REPO_MANIFEST_API + '?t=' + Date.now(),                           // ① Gitee API(权威, 0.13.55 起匿名)
-        `https://api.github.com/repos/${M.repo}/contents/manifest.json?t=${Date.now()}`, // ② GitHub API(权威镜像, 带 gh token/匿名)
-        `https://raw.githubusercontent.com/${M.repo}/${M.branch}/manifest.json?t=${Date.now()}`, // ③ GitHub raw(CDN 可能缓存旧)
-        `https://cdn.jsdelivr.net/gh/${M.repo}@${M.branch}/manifest.json`,        // ④ jsDelivr CDN(缓存较久, 仅兜底)
-        'https://gitee.com/satosaki/tavern-synchronization-plugin/raw/master/manifest.json', // ⑤ Gitee raw
-    ];
-    const found = [];
-    let foundApi = false; // 任一权威源成功 → 检测结果可信(CDN回声取不到更高版本)
-    let lastErr = null;
-    for (const url of sources) {
-        try {
-            const headers = {};
-            if (url.includes('api.github.com')) { headers['Accept'] = 'application/vnd.github+json'; if (settings.token && sv.includes('github')) headers['Authorization'] = 'Bearer ' + settings.token; }
-            const r = await fetch(url, { cache: 'no-store', headers, redirect: 'follow', signal: AbortSignal.timeout(6000) });
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            const text = await r.text();
-            let v = '';
-            try {
-                const j = JSON.parse(text);
-                v = (j && typeof j.content === 'string') ? JSON.parse(__b64ToText(j.content)).version : j.version;
-            } catch { throw new Error('parse'); }
-            v = String(v || '').trim();
-            if (v) {
-                found.push(v);
-                // 0.12.126 权威判定放宽: Gitee API 匿名限流很凶(实测403), 而 Gitee raw(gitee.com/.../raw) 与 API 同主仓同源不滞后——
-                //   都算权威; 否则限流时只剩 GitHub 发布仓镜像(常年滞后, 如停在0.12.89) → max取旧版 → 误判"本机已最新", TT/任何端都检测不到新版(用户实报)
-                if (url.includes('gitee.com/api') || url.includes('gitee.com/satosaki/tavern-synchronization-plugin/raw')) foundApi = true;
-            }
-        } catch (e) { lastErr = e; }
-    }
-    if (!found.length) throw lastErr || new Error('所有更新源均失败');
-    __csRemoteAuthoritative = foundApi; // 0.12.3: 权威源有没有成功——决定"已是最新"是否可信
-    // 取可达源里的最大版本(拉平 CDN 旧缓存)
-    return found.reduce((a, b) => (__csCompareVer(b, a) > 0 ? b : a));
-}
-window.__csRenderUpdateBtn = function (remoteVer) {
-    const slot = document.getElementById('cs_upd_slot');
-    if (!slot || slot.querySelector('.cs-upd-btn')) return;
-    const btn = document.createElement('button');
-    btn.className = 'cs-btn cs-upd-btn';
-    btn.type = 'button';
-    btn.textContent = '⬆ 可更新至 v' + remoteVer;
-    btn.title = '点击自动更新插件，完成后自动刷新页面';
-    btn.addEventListener('click', () => __csDoSelfUpdate(btn, remoteVer));
-    slot.textContent = '';
-    slot.appendChild(btn);
-};
-window.__csCheckUpdate = async function (opts) {
-    try {
-        const remoteVer = await __csFetchRemoteVer();
-        if (__csCompareVer(remoteVer, PLUGIN_VERSION) > 0) {
-            if (opts && opts.auto && settings.autoUpdate) {
-                toastr.info('🌐 检测到新版本 v' + remoteVer + '，自动更新中…', null, { timeOut: 4000 });
-                __csDoSelfUpdate(null, remoteVer);
-            } else {
-                __csRenderUpdateBtn(remoteVer);
-                // 0.12.133 启动时发现新版但没开自动更新 → 提示一次(用户不在面板也能知道), 避免静默
-                if (opts && opts.notify) toastr.info('ℹ️ 发现新版本 v' + remoteVer + '——插件设置里点「⬆ 可更新」即可升级', null, { timeOut: 6000 });
-            }
-        }
-    } catch { }
-};
-// 0.12.123 自身 manifest 完好性校验(更新成功后/刷新前): 能 fetch 到自身 manifest.json 且含 js+version 才算完好。
-//   背景(考核 kimi 同因修复): git pull 若弱网中断可能损坏文件 → 直接刷新会让 ST 加载不到 manifest → 扩展从列表消失且重装报已存在。
-//   ⚠️ 多路径探测：物理目录可能带 third-party/ 前缀或为纯目录名，死拼一条 URL 会 404 → 误报校验失败。
-async function __csVerifySelfManifest() {
-    try {
-        const f = window.__csSelfFolder || 'st-chat-sync';
-        const candidates = [
-            `/scripts/extensions/${f}/manifest.json`,
-            `/scripts/extensions/third-party/${f}/manifest.json`,
-        ];
-        for (const p of [...new Set(candidates)]) {
-            try {
-                const r = await fetch(p, { cache: 'no-store' });
-                if (!r.ok) continue;
-                const mj = await r.json().catch(() => null);
-                if (mj && mj.js && mj.version) return true;
-            } catch { }
-        }
-        return false;
-    } catch { return false; }
-}
-// 一键自更新(走酒馆官方 /api/extensions/update)
-async function __csDoSelfUpdate(btn, remoteVer) {
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ 更新中…'; }
-    // 用自身实际文件夹名调接口(不硬编码)
-    const selfName = window.__csSelfFolder || 'st-chat-sync';
-    let lastErr_s = ''; // 0.12.119 声明局部(原代码 lastErr_g/lastErr_s 未声明泄漏到全局)
-    // 阶段1: 官方 update 接口(git pull 当前目录 remote; 全局/用户两种位置都试)
-    // 0.12.138 自动重试: 首次全灭后等 2s 再试一轮(救瞬时抖动/代理短暂不可用), 仍失败才提示
-    const __tryUpdateOnce = async () => {
-        for (const g of [true, false]) {
-            try {
-                const r = await fetch('/api/extensions/update', {
-                    method: 'POST', headers: getRequestHeaders(),
-                    body: JSON.stringify({ extensionName: selfName, global: g }),
-                });
-                if (r.status === 404) continue;
-                if (!r.ok) { lastErr_s = 'HTTP ' + r.status; continue; }
-                const j = await r.json().catch(() => ({}));
-                if (j.isUpToDate) { if (btn) btn.textContent = '✓ 已是最新'; return 'uptodate'; }
-                if (btn) btn.textContent = '✅ 已更新';
-                // 0.12.124 更新接口成功 = git pull 完成，不再做 manifest 自校验(HTTP 拼路径易 404 误报
-                // 误判会让用户卡在"已更新但提示校验失败")。官方 update 成功即可信，统一走协调刷新。
-                toastr.success('🌐 一键云同步：已更新到 v' + remoteVer + '，即将自动刷新', null, { timeOut: 4000 });
-                window.__csDoReload(); // 协调刷新(多插件并发由最后完成者统一) + watchdog兜底必刷
-                return 'ok';
-            } catch (e2) { }
-        }
-        return 'fail';
+// ── 自更新：所有入口共用宿主 Git 更新、版本核验与安全刷新 ──
+function __csUpdateStorage(kind) {
+    return {
+        getItem(key) { try { return window[kind].getItem(key); } catch { return null; } },
+        setItem(key, value) { try { window[kind].setItem(key, value); } catch { } },
+        removeItem(key) { try { window[kind].removeItem(key); } catch { } },
     };
-    for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) {
-            if (btn) btn.textContent = '⏳ 重试中…';
-            await new Promise((r) => setTimeout(r, 2000));
-        }
-        const res = await __tryUpdateOnce();
-        if (res === 'ok' || res === 'uptodate') return;
-    }
-    // 0.12.119 移除"update 全灭 → 自动 delete+install 重装兜底"(同 kimi 修因): 弱网下 delete/install 中断→目录残缺/manifest损坏
-    //   → 插件从扩展列表消失且重装报"已存在"(用户实报现象); 且原兜底 delete 试 [true,false] 而 install 硬编码 global:true,
-    //   实际装 user 目录时会删掉 user 副本却装到全局 → 位置错乱。正常 git 直装形态官方 /update 即可更新, 该兜底本不该触发;
-    //   update 全灭时只明确报错, 让用户手动到扩展管理删除后重装。
-    /* ★W164（作者 2026-10-25 · Gitee 匿名拉取被关后 update 全灭 ⇒ 自动走 GitHub 删除重装兜底）：
-       改前这段只弹错误提示什么都不做（0.12.119 移除了旧兜底）。现在 Gitee 本身把正常更新堵死了。
-       安全措施：一次性旗 cs_github_fallback / 整个兜底 try/catch / install 失败时弹手动重装提示。
-       设置安全性已实测（8002）：删掉插件文件夹后 settings.json 里的数据完全不变。 */
-    if (btn) { btn.disabled = false; btn.textContent = '⬆ 可更新'; }
-    /* ★W164b（作者报"手机端插件消失"）：TT/手机上禁用此兜底 —— TT 的 delete/install 接口
-       会把 third-party/ 前缀剥掉 ⇒ 删错路径/装错路径 ⇒ 插件从 third-party/ 目录消失。 */
-    const isTT = !!(window.__TAURITAVERN__ || window.__TAURITAVERN_MAIN_READY__);
-    const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
-    if (isTT || isMobile) {
-        toastr.error('🌐 一键云同步：更新失败(' + (lastErr_s || '网络错误') + ')。Gitee 匿名克隆已被关闭，自动更新暂不支持 TT/手机。请用电脑浏览器打开酒馆 →「管理扩展」删除本插件后用以下链接重装（设置不会丢）：<br>https://github.com/SakiPr1me/st-chat-sync-release.git', null, { escapeHtml: false, timeOut: 20000 });
-        return;
-    }
-    let ghTried = false;
-    try { ghTried = localStorage.getItem('cs_github_fallback') === '1'; } catch (e) { }
-    if (!ghTried) {
-        try { localStorage.setItem('cs_github_fallback', '1'); } catch (e) { }
-        try {
-            if (btn) btn.textContent = '⏳ 从 GitHub 重装…';
-            toastr.info('Gitee 更新失败，正在从 GitHub 重装…（设置不会丢失）', '一键云同步', { timeOut: 8000 });
-            const H = getRequestHeaders();
-            const del = await fetch('/api/extensions/delete', { method: 'POST', headers: H, body: JSON.stringify({ extensionName: selfName, global: false }) });
-            if (!del.ok && del.status !== 404) throw new Error('delete HTTP ' + del.status);
-            const GH_URL = 'https://github.com/SakiPr1me/st-chat-sync-release.git';
-            const inst = await fetch('/api/extensions/install', { method: 'POST', headers: Object.assign({}, H, { 'Content-Type': 'application/json' }), body: JSON.stringify({ url: GH_URL, global: false }) });
-            if (!inst.ok) throw new Error('install HTTP ' + inst.status);
-            try { toastr.success('🌐 已从 GitHub 重装最新版 v' + (remoteVer || '') + '，即将刷新', null, { timeOut: 4000 }); } catch (e) { }
-            window.__csDoReload();
-            return;
-        } catch (fbErr) {
-            console.warn('[一键云同步] GitHub 兜底也失败：', fbErr);
-            try { localStorage.removeItem('cs_github_fallback'); } catch (e) { }
-        }
-    }
-    toastr.error('🌐 一键云同步：更新失败(' + (lastErr_s || '网络错误') + ')。Gitee 匿名克隆已被关闭。请到「管理扩展」删除本插件后用以下链接重装（设置不会丢）：<br>https://github.com/SakiPr1me/st-chat-sync-release.git', null, { escapeHtml: false, timeOut: 15000 });
 }
-// 🔍 手动检测: 四态结果直接显示在按钮上(有新版/最新/本地更高/失败), 3 秒后还原待机
-window.__csManualCheck = async function (btn) {
-    // 检测失败后的再点: 直接走官方更新(更新不需要令牌/不需要检测成功), 点完即尝试升到最新
-    if (btn.dataset.forceUpdate) {
-        const ver = btn.dataset.forceUpdVer || '最新版';
-        delete btn.dataset.forceUpdate;
-        delete btn.dataset.forceUpdVer;
-        delete btn.dataset.done;
-        __csDoSelfUpdate(btn, ver);
-        return;
-    }
-    if (btn.dataset.busy) return;
-    if (btn.dataset.done) { btn.textContent = '检测更新'; delete btn.dataset.done; delete btn.dataset.result; }
-    btn.dataset.busy = '1';
-    const oldTitle = btn.title;
-    btn.textContent = '⏳';
-    btn.title = '正在检测…';
-    let txt = '', title2 = '', cls = '';
-    try {
-        const remoteVer = await __csFetchRemoteVer();
-        const state = __csTriageVer(PLUGIN_VERSION, remoteVer, __csRemoteAuthoritative);
-        // 0.12.71 修复悬挂 else: 旧代码 if(newer){...} 后紧跟 const+if(oldUB)，后续 else-if 全挂在 if(oldUB) 上，
-        //   #cs_upd_slot 有按钮时 latest/stale/local-higher 分支被跳过 → 按钮显示与 title 矛盾/空
-        const oldUB = document.querySelector('#cs_upd_slot .cs-upd-btn'); if (oldUB) oldUB.remove();
-        // 0.12.74 检测到可更新(newer) → 直接自动更新并刷新(用户要求: 点检查更新发现新版应自动更新, 不必再点一次)
-        if (state === 'newer') {
-            btn.textContent = '⬆ 发现 v' + remoteVer + '，自动更新中…';
-            btn.title = '本机 v' + PLUGIN_VERSION + ' / 云端 v' + remoteVer;
-            delete btn.dataset.forceUpdate; delete btn.dataset.forceUpdVer; delete btn.dataset.done; delete btn.dataset.result; delete btn.dataset.busy;
-            __csDoSelfUpdate(btn, remoteVer); // 内部更新成功 → __csDoReload → 自动刷新
-            return;
-        }
-        let updateable = true;
-        // 0.12.72 归并: 只要与云端版本不一致(不论云端更高还是本地更高)统一"⬆ 点击更新至 vX"; 仅真"已是最新"不可点; stale(无法确认)仍给更新入口
-        if (state === 'latest') { txt = '✅ 已是最新'; cls = 'same'; updateable = false; }
-        else if (state === 'stale') { txt = '🔄 无法连到权威源（镜像 v' + remoteVer + '）·点此直接更新到最新'; cls = 'same'; }
-        else { txt = '⬆ 点击更新至 v' + remoteVer; cls = 'newer'; }
-        if (updateable) { btn.dataset.forceUpdate = '1'; btn.dataset.forceUpdVer = remoteVer; }
-        else { delete btn.dataset.forceUpdate; delete btn.dataset.forceUpdVer; }
-        title2 = '本机 v' + PLUGIN_VERSION + ' / 云端发布 v' + remoteVer + ((state === 'stale' || (state === 'local-higher' && !__csRemoteAuthoritative)) ? '\n⚠ Gitee 权威源本次未连通，仅镜像/CDN 回声——版本可能滞后。再点一次＝直接执行官方更新（无需令牌/检测）' : '\n（更新源：' + PLUGIN_REPO_MANIFEST_API + '）');
-    } catch (e) {
-        txt = '❌ 检测失败';
-        title2 = String(e).slice(0, 80) + '\n（再点一次按钮＝直接执行官方更新，无需令牌/检测）';
-        cls = 'fail';
-        btn.dataset.forceUpdate = '1';
-        // 0.12.133 失败也弹 toast(带原因), 不只按钮四态(3秒后还原用户可能没看到)
-        try { toastr.error(`❌ 检测更新失败：${String((e && e.message) || e).slice(0, 120)}（可再点一次直接尝试更新）`, null, { timeOut: 6000 }); } catch { }
-    }
-    btn.textContent = txt;
-    btn.title = title2;
-    btn.dataset.result = cls;
-    btn.dataset.done = '1';
-    delete btn.dataset.busy;
-};function renderSettingsPanel() {
+function __csUpdateReloadBusy() {
+    if (__csSyncBusy || window.__csAllPushRunning || window.__csConflictBusy || __csBusyEl) return true;
+    if (typeof __stCompat.isGenerating === 'function') return !!__stCompat.isGenerating();
+    return !!__stCompat.is_send_press || !!getContext()?.streamingProcessor;
+}
+const csSelfUpdater = createSelfUpdater({
+    entryUrl: import.meta.url, loadedVersion: PLUGIN_VERSION,
+    storage: __csUpdateStorage('localStorage'), sessionStorage: __csUpdateStorage('sessionStorage'),
+    fetch: (...args) => fetch(...args), getRequestHeaders,
+    getAutoUpdate: () => settings.autoUpdate === true,
+    isBusy: __csUpdateReloadBusy, reload: () => location.reload(),
+    locks: typeof navigator !== 'undefined' ? navigator.locks : null,
+    notify: (kind, message) => { try { toastr[kind]?.(message, null, { timeOut: 6000 }); } catch { } },
+});
+function __csPaintUpdateStatus() {
+    const button = document.getElementById('cs_chk_manual');
+    if (!button) return;
+    const status = csSelfUpdater.snapshot();
+    button.disabled = status.pending;
+    button.textContent = status.stage === 'idle' || status.stage === 'disabled' ? '检测更新' : status.label;
+    button.title = '检查并更新当前安装的插件，聊天或同步结束后自动刷新';
+}
+csSelfUpdater.subscribe(__csPaintUpdateStatus);
+window.__csSelfUpdateStatus = () => csSelfUpdater.snapshot();
+window.__csCheckUpdate = () => csSelfUpdater.start();
+window.__csManualCheck = button => csSelfUpdater.update(button, false);
+function renderSettingsPanel() {
     const container = document.getElementById('chat_sync_settings');
     if (!container) return;
     const worldName = currentWorldName();
@@ -12874,25 +12651,8 @@ jQuery(() => {
     if (Array.isArray(settings.floatPageKeys)) { delete settings.floatPageKeys; saveSettingsDebounced(); } // 0.12.15: 清理0.12.6旧存档, 防误导新入口
     __csUpdateFloat();
     __csUpdateMenuEntries();
-    // 检测远程新版本(面板稳定后); 勾选了「自动更新」则启动即自动升级
-    setTimeout(() => { try { if (settings.autoUpdate) { window.__csCheckUpdate && window.__csCheckUpdate({ auto: true }); } else { window.__csCheckUpdate && window.__csCheckUpdate({ notify: true }); } } catch { } }, 500);
-    // 0.12.5 自愈刷新: 磁盘上的插件版本 > 本页正在运行的旧代码 → 说明此前一次更新的自动刷新没完成(手机WebView/协调函数失效/脚本缓存)
-    // → 本次加载直接自刷新拉齐。sessionStorage 防抖: 磁盘版本与运行版本持续不一致(半写/开发版)时不反复刷
-    setTimeout(() => {
-        try {
-            const manUrl = new URL('manifest.json', import.meta.url);
-            fetch(manUrl.href + (manUrl.href.includes('?') ? '&' : '?') + 't=' + Date.now(), { cache: 'no-store' })
-                .then(r => (r.ok ? r.json() : null))
-                .then(j => {
-                    if (!j || !j.version) return;
-                    if (__csCompareVer(j.version, PLUGIN_VERSION) > 0 && sessionStorage.getItem('cs_selfheal_' + j.version) !== '1') {
-                        sessionStorage.setItem('cs_selfheal_' + j.version, '1');
-                        toastr.info('🔄 🌐 一键云同步：检测到磁盘已升级到 v' + j.version + '，自动刷新加载新版本…', null, { timeOut: 3000 });
-                        setTimeout(() => { if (!window.__csReloadGuard) { window.__csReloadGuard = 1; location.reload(); } }, 800);
-                    }
-                }).catch(() => { });
-        } catch { }
-    }, 1500);
+    // 启动检查与磁盘版本自愈共用状态机；关闭自动更新仍可载入已安装的新版本。
+    setTimeout(() => { csSelfUpdater.start().catch(e => console.warn('[chat-sync] 更新检查未完成', e)); }, 500);
     // 已配置则自动静默连接
     autoConnectIfConfigured();
     // 延迟注册 /chat-sync 命令（绕开 ST 1.18 循环依赖）
