@@ -3,7 +3,7 @@
 // 云端：Gitee Contents API（浏览器直连，CORS 已实测放行）
 
 import { extension_settings, getContext } from '../../../extensions.js';
-import { createSelfUpdater } from './self-update.js?b=0.13.67';
+import { createSelfUpdater } from './self-update.js?b=0.13.68';
 import { eventSource, event_types, saveSettingsDebounced, saveSettings, saveCharacterDebounced, displayPastChats, openCharacterChat, getRequestHeaders, getCharacters, select_selected_character, setCharacterId, reloadCurrentChat, doNewChat, deleteCharacter, chat_metadata, saveMetadata, scrollChatToBottom, settings as stSettings } from '../../../../script.js';
 // 0.12.23 旧版酒馆兼容(1.13/1.14看不到插件的真凶): importCharacterChat/redisplayChat 在1.14未导出/不存在——
 // 顶层命名导入会让模块链接失败、整个插件静默消失。改命名空间导入+运行时探测降级：旧版能加载，功能优雅降级
@@ -44,7 +44,7 @@ try {
 } catch { window.__csSelfFolder = 'st-chat-sync'; }
 
 const extensionName = 'st_chat_sync';
-const PLUGIN_VERSION = '0.13.67'; // ⚠️ 与 manifest.json version 同步升(扩展更新机制靠它), 面板顶部显示供用户自查版本
+const PLUGIN_VERSION = '0.13.68'; // ⚠️ 与 manifest.json version 同步升(扩展更新机制靠它), 面板顶部显示供用户自查版本
 const DEFAULT_SETTINGS = {
     owner: '',
     repo: '',
@@ -129,7 +129,7 @@ function __csBase() {
 //   settings.server 到处被 includes() 当"平台标记"解析 ⇒ 塞 CF 域名会被判成 Gitee/GitHub（全链路走错分支）。
 function csIsCF() { return String(settings.backend || '') === 'cf'; }
 function csBackend() { return csIsCF() ? CFBackend : GitBackend; }
-function csConfigured() { return csIsCF() ? !!String(settings.cfKey || '').trim() : !!(settings.owner && settings.repo && settings.token); }
+function csConfigured() { return csIsCF() ? !!(__csCfRoot() && String(settings.cfKey || '').trim()) : !!(settings.owner && settings.repo && settings.token); }
 function csPlatformName() {
     if (csIsCF()) return 'Cloudflare(自建)';
     const b = __csBase();
@@ -388,19 +388,15 @@ const GitBackend = {
             const r = await this.fetchWrapped(`${base}/projects/${encodeURIComponent(`${settings.owner}/${settings.repo}`)}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(branch)}`, { headers: { 'PRIVATE-TOKEN': settings.token }, cache: 'no-store' });   // ★0.13.38
             if (r.status === 404) return null;
             if (!r.ok) throw new Error('HTTP ' + r.status);
-            return { content: await r.text(), sha: '1' };
+            const bytes = new Uint8Array(await r.arrayBuffer());
+            return { content: new TextDecoder().decode(bytes), sha: await gitBlobSha(bytes) };
         }
         // GitHub: contents GET 对 >~1MB 文件 content 为空(实测), 用 Git Blob API 取全量
         if (this.isGithub()) {
             const j = await this._ghContentsGet(path);
             if (!j) return null;
-            if (!j.content && j.sha) {
-                const b = await this.fetchWrapped(`${this.base}/repos/${settings.owner}/${settings.repo}/git/blobs/${j.sha}`, { headers: this.auth() });   // ★0.13.38
-                if (b.ok) { const bj = await b.json(); if (bj.content && bj.encoding === 'base64') return { content: b64Decode(bj.content), sha: j.sha }; }
-                return null;
-            }
-            if (j.content === undefined) return null;
-            return { content: b64Decode(j.content), sha: j.sha };
+            const b64 = await this.githubFileBase64(path, j);
+            return { content: b64Decode(b64), sha: j.sha };
         }
         const r = await this.req(path);
         if (r.status === 404) return null;
@@ -419,18 +415,12 @@ const GitBackend = {
             const buf = new Uint8Array(await r.arrayBuffer());
             let b64 = '';
             for (let i = 0; i < buf.length; i += 0x6000) b64 += btoa(String.fromCharCode.apply(null, buf.subarray(i, i + 0x6000))); // 0x6000 为3的倍数, 分块拼接不产生中段'='补齐符
-            return { b64, sha: '1' };
+            return { b64, sha: await gitBlobSha(buf) };
         }
         if (this.isGithub()) {
             const j = await this._ghContentsGet(path);
             if (!j) return null;
-            if (!j.content && j.sha) {
-                const b = await this.fetchWrapped(`${this.base}/repos/${settings.owner}/${settings.repo}/git/blobs/${j.sha}`, { headers: this.auth() });   // ★0.13.38
-                if (b.ok) { const bj = await b.json(); if (bj.content && bj.encoding === 'base64') return { b64: bj.content, sha: j.sha }; }
-                return null;
-            }
-            if (j.content === undefined) return null;
-            return { b64: j.content, sha: j.sha };
+            return { b64: await this.githubFileBase64(path, j), sha: j.sha };
         }
         const r = await this.req(path);
         if (r.status === 404) return null;
@@ -438,12 +428,25 @@ const GitBackend = {
         if (!j || typeof j !== 'object' || Array.isArray(j) || j.content === undefined) return null;
         return { b64: j.content, sha: j.sha };
     },
+    async githubFileBase64(path, entry) {
+        if (!entry.sha) throw new Error('GitHub 返回的文件信息不完整：' + path);
+        if (entry.size === 0 && entry.content === '') return '';
+        if (typeof entry.content === 'string' && entry.content && entry.encoding === 'base64') return entry.content;
+        const url = `${this.base}/repos/${settings.owner}/${settings.repo}/git/blobs/${encodeURIComponent(entry.sha)}`;
+        const response = await this.req(path, { absUrl: url });
+        if (!response.ok) throw new Error(`GitHub 大文件读取失败（HTTP ${response.status}）：${path}`);
+        const blob = await response.json().catch(() => null);
+        if (blob?.encoding !== 'base64' || typeof blob.content !== 'string' || (!blob.content && blob.size !== 0)) {
+            throw new Error('GitHub 返回的大文件内容无效：' + path);
+        }
+        return blob.content;
+    },
     // GitHub contents GET(统一入参处理, 返回解析对象或 null)
     async _ghContentsGet(path) {
         const r = await this.req(path);
         if (r.status === 404) return null;
         const j = await r.json();
-        if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+        if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('GitHub 返回的文件信息不完整：' + path);
         return j;
     },
     // GitLab 专用: 默认分支探测(「连接」成功时也可写入) + 一次 commit(action 数组)
@@ -805,8 +808,9 @@ const CFBackend = {
     async rawBytes(path) {
         const r = await this.req('', { absUrl: `${this.url(path)}?raw=1` });
         if (r.status === 404) return null;
+        const sha = this.requireFileSha(r.headers.get('X-YWP-SHA'));
         const bytes = new Uint8Array(await r.arrayBuffer());
-        return { bytes, sha: String(r.headers.get('X-YWP-SHA') || ''), size: bytes.length };
+        return { bytes, sha, size: bytes.length };
     },
     // ?raw=1 → 文本（与 getText 同语义；只用于"确定是文本"的大文件读取）
     async rawText(path) {
@@ -820,7 +824,7 @@ const CFBackend = {
     async headMeta(path) {
         const r = await this.req('', { absUrl: this.url(path), method: 'HEAD' });
         if (r.status === 404) return null;
-        return { sha: String(r.headers.get('X-YWP-SHA') || ''), size: Number(r.headers.get('X-YWP-SIZE')) || 0 };
+        return { sha: this.requireFileSha(r.headers.get('X-YWP-SHA')), size: Number(r.headers.get('X-YWP-SIZE')) || 0 };
     },
     errOf(r, path, bodyText) {
         const base = __csCfApiMsg(r && r.status, bodyText);
@@ -832,12 +836,17 @@ const CFBackend = {
     rateHeaders() { return { remaining: '', limit: '', reset: 0, retryAfter: 0 }; },
     isRateLimit() { return false; },
     retryWaitMs() { return 1800; },
+    requireFileSha(sha, operation = '读取') {
+        if (!/^[a-f0-9]{40}$/i.test(sha || '')) throw new Error(`自建云端${operation}没有返回有效的文件确认，请检查后端地址和部署`);
+        return sha;
+    },
     // ★按 encoding 分流：文本=原文；二进制=base64（设计 §2.3 里"最容易写错的一条"）
     async getText(path) {
         const r = await this.req(path);
         if (r.status === 404) return null;
         const j = await r.json().catch(() => null);
-        if (!j || typeof j !== 'object' || Array.isArray(j) || j.content === undefined) return null;
+        if (typeof j?.content !== 'string' || !['base64', 'utf8'].includes(j.encoding)) throw new Error('自建云端没有返回文件内容，请检查后端地址和部署');
+        this.requireFileSha(j.sha);
         if (j.encoding === 'base64') return { content: b64Decode(j.content), sha: j.sha };
         return { content: String(j.content == null ? '' : j.content), sha: j.sha };
     },
@@ -854,7 +863,7 @@ const CFBackend = {
         if (sha) body.sha = sha;
         const r = await this.putIdempotent(path, body);   // ★0.13.37：无 sha 的写走"瞬时失败重试一次"
         const j = await r.json().catch(() => null);
-        const newSha = (j && j.content && j.content.sha) ? j.content.sha : (j && j.sha);
+        const newSha = this.requireFileSha(j?.content?.sha || j?.sha, '上传');
         __evictChatsDirOf(path);
         return newSha;
     },
@@ -881,7 +890,7 @@ const CFBackend = {
         if (sha) body.sha = sha;
         const r = await this.putIdempotent(path, body);   // ★0.13.37：无 sha 的写走"瞬时失败重试一次"
         const j = await r.json().catch(() => null);
-        const newSha = (j && j.content && j.content.sha) ? j.content.sha : (j && j.sha);
+        const newSha = this.requireFileSha(j?.content?.sha || j?.sha, '上传');
         __evictChatsDirOf(path);
         return newSha;
     },
@@ -895,13 +904,7 @@ const CFBackend = {
         const r = await this.req('', { absUrl: abs });
         if (r.status === 404) return [];
         const j = await r.json().catch(() => null);
-        if (!Array.isArray(j)) {
-            // ★0.13.36（TT 冒烟支 P2）：响应不是 JSON 时以前**静默当"空目录"** ⇒ 出过"首次连接五行恒 0"的假读数
-            //   （典型成因：base 还没落定 ⇒ URL 退化成相对路径 ⇒ 打到酒馆自己的源、SPA 兜底 200+HTML）。
-            //   留一句 warn（带落点 URL），读数不再无声无息。
-            if (r.status === 200) { try { console.warn('[chat-sync] 列目录响应不是 JSON（可能地址未落定 / 被 SPA 兜底页接管）· 落点 ' + abs); } catch { } }
-            return [];
-        }
+        if (!Array.isArray(j)) throw new Error('自建云端没有返回目录，请检查后端地址和部署');
         return j.map((x) => ({ name: x.name, path: x.path, type: x.type === 'dir' ? 'dir' : 'file', sha: x.type === 'dir' ? '' : (x.sha || ''), size: Number(x.size) || 0 }));
     },
     // 递归列全部文件：一次请求（CF 没有 N+1）
@@ -910,8 +913,8 @@ const CFBackend = {
         const r = await this.req('', { absUrl: abs });
         if (r.status === 404) return acc;
         const j = await r.json().catch(() => null);
-        if (r.status === 200 && !Array.isArray(j)) { try { console.warn('[chat-sync] 递归列目录响应不是 JSON（可能地址未落定 / 被 SPA 兜底页接管）· 落点 ' + abs); } catch { } }   // ★0.13.36（同 listEntries：不再静默当空）
-        const out = Array.isArray(j) ? j.filter((x) => x.type === 'file').map((x) => ({ path: x.path, sha: x.sha || '', size: Number(x.size) || 0 })) : [];
+        if (!Array.isArray(j)) throw new Error('自建云端没有返回目录，请检查后端地址和部署');
+        const out = j.filter(x => x.type === 'file').map(x => ({ path: x.path, sha: x.sha || '', size: Number(x.size) || 0 }));
         return acc.concat(out);
     },
     // 删除：幂等（不存在也算成功）；给了 sha 但不匹配 ⇒ 409（人话："先重新读一遍再点一次"）
@@ -1129,7 +1132,6 @@ function currentChatFileName() {
 // 短聊天仍存整文件(legacy)；读取时 manifest 存在则拼装、否则按整文件读 → 新旧格式共存可读。
 // 上传：按段 sha 比对只传变化的段；同时清理失效旧段与 legacy 整文件。
 const SEG_MIN_MSGS = 200;   // 低于此楼数不分段（避免小聊天文件爆炸）
-const SEG_PART_SIZE = 100;  // (保留兼容)固定每段楼数 —— 仅老数据/单测用, 生产已改按大小自适应
 const SEG_TARGET_BYTES = 1024 * 1024; // 每段目标大小 ~1MB(自适应切段): 重楼层自动少几楼一段/轻楼层自动多几楼一段; 续写只重传 ≤1MB 的末段, 整条取回请求数=大小MB数
 // ── 纯函数（单测覆盖）──
 // ★0.13.38-⑧（§21.1-15）：批量汇总——**只要带失败项就改用警示色**（文案一个字不改；只换 toastr 档位）。
@@ -1149,14 +1151,9 @@ function __csChatStemOf(name) {
         .replace(/^chats\//, '')
         .replace(/\.meta\.json$/, '')
         .replace(/\.manifest\.json$/, '')
-        .replace(/(\.p\d{3}\.jsonl|\.jsonl)+$/i, '');
+        .replace(/(\.p\d+\.jsonl|\.jsonl)+$/i, '');
 }
-function partFileName(stem, i) { return `${stem}.p${String(i + 1).padStart(3, '0')}.jsonl`; }
-function splitChatSegments(messages, partSize) {
-    const out = [];
-    for (let i = 0; i < (messages || []).length; i += partSize) out.push(messages.slice(i, i + partSize));
-    return out;
-}
+function partFileName(stem, i, stamp = '') { return `${stem}.p${stamp}${String(i + 1).padStart(3, '0')}.jsonl`; }
 // 按目标大小自适应切段(确定性: 同样内容永远同样切法): 攒楼层直到再加一段就超过 target 就切;
 // 单行超 target 也自成一段(保证至少1行)。字节长度用 UTF-8 TextEncoder —— 与云端存取的文本字节一致。
 function splitChatSegmentsBySize(lines, targetBytes) {
@@ -1174,15 +1171,6 @@ function splitChatSegmentsBySize(lines, targetBytes) {
 function assembleChatText(headerObj, partTexts) {
     const headerLine = (headerObj !== undefined && headerObj !== null) ? JSON.stringify(headerObj) : '';
     return (headerLine ? headerLine + '\n' : '') + partTexts.map((t) => String(t).replace(/\s+$/, '')).filter(Boolean).join('\n') + '\n';
-}
-function diffChatManifestParts(newParts, cloudManifest) {
-    // {uploadIdx:需重传的段下标(按sha比对), removeFiles:云端已失效的段文件(不在新清单里)}
-    const cloudByFile = new Map((((cloudManifest && cloudManifest.parts) || []).map((x) => [x.file, x.sha])));
-    const uploadIdx = [];
-    newParts.forEach((np, i) => { if (cloudByFile.get(np.file) !== np.sha) uploadIdx.push(i); });
-    const newFiles = new Set(newParts.map((x) => x.file));
-    const removeFiles = [...cloudByFile.keys()].filter((f) => !newFiles.has(f));
-    return { uploadIdx, removeFiles };
 }
 // ── 异步存取（推/拉路径统一走这里，对上层透明：仍是"整条聊天的 jsonl 文本"） ──
 // 0.12.75: crypto.subtle 仅安全上下文(HTTPS/localhost)可用——云酒馆是 http://IP 非安全上下文 → crypto.subtle 为 undefined,
@@ -1227,122 +1215,172 @@ async function sha1Text(text) {
     return await sha1Bytes(bytes); // 已是 hex, 直接返回
 }
 // 读云端一条聊天 → {content:整条jsonl文本, sha:manifest sha(分段)/文件sha(legacy)} 或 null
-async function getCloudChat(chatPath) {
-    const mf = await Gitee.getText(manifestPathOf(chatPath)).catch(() => null);
-    if (mf && mf.content) {
-        let m = null; try { m = JSON.parse(mf.content); } catch { }
-        if (m && Array.isArray(m.parts) && m.parts.length) {
-            // 0.13.27：分段读走大文件专线（CF 档 = ?raw=1；每段可达 1MB ⇒ 少发 JSON 转义/外壳的字节）
-            const texts = await Promise.all(m.parts.map((pt) => csReadBigText(pt.file).then((c) => (c && c.content) || '').catch(() => '')));
-            // v2: header 在独立 meta 文件; v1: 内嵌(兼容旧数据)
-            let headerObj = m.header !== undefined ? m.header : null;
-            if (m.v >= 2 && m.metaFile) {
-                const meta = await Gitee.getText(chatPath.slice(0, chatPath.lastIndexOf('/') + 1) + m.metaFile).catch(() => null);
-                if (meta && meta.content) { try { headerObj = JSON.parse(meta.content); } catch { } }
-            }
-            return { content: assembleChatText(headerObj, texts), sha: mf.sha };
-        }
-    }
-    return (await csReadBigText(chatPath).catch(() => null)) || null;   // legacy 整文件：可能很大 ⇒ 也走大文件专线
-}
-// 写云端一条聊天（jsonlText=整条文本, message=提交说明）。返回 manifest/文件 sha。
-async function putCloudChat(chatPath, jsonlText, message) {
-    const lines = String(jsonlText).split('\n').filter((l) => l.trim());
-    let headerObj = null; const msgLines = [];
-    lines.forEach((l, idx) => {
-        if (idx === 0) {
-            try { const o = JSON.parse(l); if (o && typeof o === 'object' && !('mes' in o)) { headerObj = o; return; } } catch { }
-        }
-        msgLines.push(l);
-    });
-    const legacy = await csCfShaOnly(chatPath, () => Gitee.getText(chatPath).catch(() => null));   // 0.13.27：CF 档只拿 sha 走 HEAD（legacy 可能是整条大聊天，不再整个读回来）
-    if (msgLines.length < SEG_MIN_MSGS) {
-        // 短聊天：整文件存储 + 清掉可能存在的旧分段副产物
-        const sha = await Gitee.putText(chatPath, jsonlText, legacy?.sha, message);
-        await __cleanupSegmentFiles(chatPath, null);
-        return sha;
-    }
-    const stem = String(chatPath).replace(/\.jsonl$/i, '').split('/').pop();
+function cloudChatLocation(chatPath) {
     const dir = chatPath.slice(0, chatPath.lastIndexOf('/') + 1);
-    const segs = splitChatSegmentsBySize(msgLines, SEG_TARGET_BYTES); // 按大小自适应切段
-    const parts = [];
-    let startFloor = 0;
-    for (let i = 0; i < segs.length; i++) {
-        parts.push({ file: dir + partFileName(stem, i), start: startFloor, count: segs[i].length, sha: await sha1Text(segs[i].join('\n')) });
-        startFloor += segs[i].length;
-    }
-    const cloudMf = await Gitee.getText(manifestPathOf(chatPath)).catch(() => null);
-    let cloudManifest = null; try { cloudManifest = cloudMf ? JSON.parse(cloudMf.content) : null; } catch { }
-    const diff = diffChatManifestParts(parts, cloudManifest);
-    for (const i of diff.uploadIdx) { // 写仓恒串行
-        const text = segs[i].join('\n');
-        // 0.13.27：CF 档"只拿 sha"走 HEAD（原来要把整段 ~1MB 读回来只为算 sha）
-        await Gitee.putText(parts[i].file, text, (await csCfShaOnly(parts[i].file, () => Gitee.getText(parts[i].file).catch(() => null)))?.sha, message + ` part ${i + 1}`);
-    }
-    // 清失效旧段；全部段写成功后再动 manifest 和 legacy
-    await __cleanupSegmentFiles(chatPath, parts);
-    if (legacy) await Gitee.deleteFile(chatPath, legacy.sha, 'remove legacy whole file (segmented)');
-    // v2 清单瘦身: header(含 chat_metadata, 可达数百KB)挪到独立 meta 文件, 只在自身指纹变化时才重传 ——
-    // 之前 v1 把 header 内嵌清单, 每次推送都要重传整个大清单
-    const metaPath = dir + stem + '.meta.json';
-    const metaText = JSON.stringify(headerObj);
-    const metaSha = await sha1Text(metaText);
-    if (!(cloudManifest && cloudManifest.v >= 2 && cloudManifest.metaSha === metaSha)) {
-        await Gitee.putText(metaPath, metaText, (await csCfShaOnly(metaPath, () => Gitee.getText(metaPath).catch(() => null)))?.sha, message + ' (meta)');
-    }
-    const manifest = { v: 3, parts, total: msgLines.length, metaFile: stem + '.meta.json', metaSha, mtime: new Date().toISOString() }; // v3: 每段带 start 起始楼层号
-    return Gitee.putText(manifestPathOf(chatPath), JSON.stringify(manifest, null, 2), cloudMf?.sha, message + ' (manifest)');
+    const stem = chatPath.slice(dir.length).replace(/\.jsonl$/i, '');
+    return { dir, stem };
 }
-// 部分下载规划(纯比对, 单测覆盖): 本地楼层按同规则切段算指纹 vs 云端清单逐段比
-// → {reuseIdx:可用本地内容的段(0下载), downloadIdx:需下载的段}
-async function planPartialDownload(localMsgLines, cloudManifest, partSize) {
-    // v3: 按清单记录的 start/count 坐标切本地内容比对 —— 不依赖任何"重新切段规则",
-    // 上传端怎么切(固定楼数/按大小自适应/边界变化)都不影响识别; 老清单无 start → 全下载(安全)
-    const lines = localMsgLines || [];
-    const reuseIdx = [], downloadIdx = [];
-    const localSegs = [];
-    for (let i = 0; i < cloudManifest.parts.length; i++) {
-        const pt = cloudManifest.parts[i];
-        if (pt.start === undefined || pt.start + pt.count > lines.length) { downloadIdx.push(i); localSegs.push(null); continue; }
-        const seg = lines.slice(pt.start, pt.start + pt.count);
-        const localSha = await sha1Text(seg.join('\n'));
-        if (localSha === pt.sha) { reuseIdx.push(i); localSegs.push(seg); }
-        else { downloadIdx.push(i); localSegs.push(null); }
+
+function parseCloudChatManifest(chatPath, file) {
+    const { dir, stem } = cloudChatLocation(chatPath);
+    const partPrefix = `${dir}${stem}.p`;
+    const invalid = () => new Error(`云端聊天「${stem}」的分段清单损坏，本次同步已停止`);
+    let manifest;
+    try { manifest = JSON.parse(file.content); } catch { throw invalid(); }
+    if (!Array.isArray(manifest?.parts) || !manifest.parts.length) throw invalid();
+    let total = 0;
+    for (const part of manifest.parts) {
+        if (!part || typeof part.file !== 'string' || !part.file.startsWith(partPrefix)
+            || !/^\d+\.jsonl$/i.test(part.file.slice(partPrefix.length)) || !Number.isInteger(part.count)
+            || part.count < 1 || !/^[a-f0-9]{40}$/i.test(part.sha || '')
+            || (part.start !== undefined && part.start !== total)) throw invalid();
+        total += part.count;
+    }
+    if (new Set(manifest.parts.map(part => part.file)).size !== manifest.parts.length
+        || (manifest.total !== undefined && manifest.total !== total)) throw invalid();
+    if (manifest.v >= 2 && (typeof manifest.metaFile !== 'string' || !manifest.metaFile.startsWith(`${stem}.meta`)
+        || !/^(?:\.[a-z0-9]+)?\.json$/i.test(manifest.metaFile.slice(stem.length + 5)))) throw invalid();
+    return manifest;
+}
+
+async function readCloudChatHeader(chatPath, manifest) {
+    if (!(manifest.v >= 2)) return manifest.header ?? null;
+    const { dir, stem } = cloudChatLocation(chatPath);
+    const meta = await Gitee.getText(dir + manifest.metaFile);
+    if (meta?.content && (!manifest.metaSha || await sha1Text(meta.content) === manifest.metaSha)) {
+        try { return JSON.parse(meta.content); } catch { /* Use the same error for invalid or missing metadata. */ }
+    }
+    throw new Error(`云端聊天「${stem}」的聊天信息缺失或校验失败，本次同步已停止`);
+}
+
+async function readCloudChatPart(chatPath, part, index) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const file = await csReadBigText(part.file);
+        if (file?.content && await sha1Text(file.content) === part.sha
+            && file.content.split('\n').filter(line => line.trim()).length === part.count) return file.content;
+    }
+    throw new Error(`云端聊天「${cloudChatLocation(chatPath).stem}」第 ${index + 1} 段缺失或校验失败，本次同步已停止`);
+}
+
+async function planPartialDownload(lines, manifest) {
+    const reuseIdx = [], downloadIdx = [], localSegs = [];
+    for (const [i, part] of manifest.parts.entries()) {
+        const segment = part.start !== undefined && part.start + part.count <= lines.length
+            ? lines.slice(part.start, part.start + part.count) : null;
+        if (segment && await sha1Text(segment.join('\n')) === part.sha) {
+            reuseIdx.push(i);
+            localSegs.push(segment);
+        } else {
+            downloadIdx.push(i);
+            localSegs.push(null);
+        }
     }
     return { reuseIdx, downloadIdx, localSegs };
 }
-// 智能取回一条聊天: 传入本地楼层 → 只下载指纹不同的段; 每段下载后重算指纹核对清单,
-// 任一段校验失败(重试一次仍坏) → 该聊天整体回退全量下载(宁可慢不可错)。
-// 返回 {content, sha, partial:{reused, downloaded, fallback}}
-async function getCloudChatSmart(chatPath, localMsgLines) {
-    const fallbackAll = async (why) => {
-        const full = await getCloudChat(chatPath);
-        if (!full) return null;
-        return { ...full, partial: { reused: 0, downloaded: 0, fallback: true, why } };
-    };
-    const mf = await Gitee.getText(manifestPathOf(chatPath)).catch(() => null);
-    if (!mf || !mf.content) return fallbackAll('no manifest'); // legacy 整文件 → 全量(本来就只有一个文件)
-    let m = null; try { m = JSON.parse(mf.content); } catch { }
-    if (!m || !Array.isArray(m.parts) || !m.parts.length) return fallbackAll('bad manifest');
-    // 归一化: 本地可能是消息对象数组(readLocalChatMsgs) → 转回与云端段一致的 jsonl 文本行
-    // (若序列化与云端原始行有字节差, 指纹对不上只会多下载, 不会错——校验层兜底)
-    const normLines = (localMsgLines || []).map((x) => (typeof x === 'string' ? x : JSON.stringify(x)));
-    const plan = await planPartialDownload(normLines, m, SEG_PART_SIZE);
-    const partTexts = new Array(m.parts.length).fill('');
-    for (const i of plan.reuseIdx) partTexts[i] = plan.localSegs[i].join('\n');
-    for (const i of plan.downloadIdx) {
-        let ok = false;
-        for (let attempt = 0; attempt < 2 && !ok; attempt++) { // 坏段重试一次
-            const c = await csReadBigText(m.parts[i].file).catch(() => null);   // 0.13.27：大文件专线（CF 档 = ?raw=1）
-            if (c && c.content && (await sha1Text(c.content)) === m.parts[i].sha) {
-                partTexts[i] = c.content; ok = true;
-            }
+
+async function readCloudChatSnapshot(chatPath, localMsgLines) {
+    const manifestPath = manifestPathOf(chatPath);
+    let mf = await Gitee.getText(manifestPath);
+    if (!mf) return csReadBigText(chatPath);
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const manifest = parseCloudChatManifest(chatPath, mf);
+            const partTexts = new Array(manifest.parts.length);
+            const normLines = (localMsgLines || []).map(line => typeof line === 'string' ? line : JSON.stringify(line));
+            const header = await readCloudChatHeader(chatPath, manifest);
+            const plan = await planPartialDownload(normLines, manifest);
+            for (const i of plan.reuseIdx) partTexts[i] = plan.localSegs[i].join('\n');
+            // A few reads at a time keep long chats fast without flooding the backend.
+            let next = 0;
+            const worker = async () => {
+                while (next < plan.downloadIdx.length) {
+                    const i = plan.downloadIdx[next++];
+                    partTexts[i] = await readCloudChatPart(chatPath, manifest.parts[i], i);
+                }
+            };
+            const workers = await Promise.allSettled(Array.from({ length: Math.min(3, plan.downloadIdx.length) }, worker));
+            const problem = workers.find(result => result.status === 'rejected');
+            if (problem) throw problem.reason;
+            return {
+                content: assembleChatText(header, partTexts), sha: mf.sha, manifestText: mf.content,
+                ...(localMsgLines ? { partial: { reused: plan.reuseIdx.length, downloaded: plan.downloadIdx.length } } : {}),
+            };
+        } catch (error) {
+            if (attempt > 0) throw error;
+            const latest = await Gitee.getText(manifestPath);
+            if (!latest || latest.content === mf.content) throw error;
+            mf = latest;
         }
-        if (!ok) return fallbackAll('part sha mismatch @' + i); // 指纹对不上 → 整体回退全量
     }
-    // 合并路径只需要消息行; header 传 null(parseJsonlMessages 会跳过无 mes 的首行, pullMerge 侧也一样)
-    return { content: assembleChatText(null, partTexts), sha: mf.sha, partial: { reused: plan.reuseIdx.length, downloaded: plan.downloadIdx.length } };
 }
+
+async function getCloudChat(chatPath) {
+    return readCloudChatSnapshot(chatPath);
+}
+
+async function putCloudChat(chatPath, jsonlText, message, expectedCloud) {
+    const lines = String(jsonlText).split('\n').filter(line => line.trim());
+    const first = lines.length ? JSON.parse(lines[0]) : null;
+    const hasHeader = first && typeof first === 'object' && !('mes' in first);
+    const header = hasHeader ? first : null;
+    const msgLines = hasHeader ? lines.slice(1) : lines;
+    if (!msgLines.length) throw new Error('本机聊天没有有效楼层，已停止上传');
+    const manifestPath = manifestPathOf(chatPath);
+    const { dir, stem } = cloudChatLocation(chatPath);
+    const conflict = () => new Error(`云端聊天「${stem}」刚被另一台设备更新，请重新同步以比较两边的新内容`);
+    const previous = await Gitee.getText(manifestPath);
+    if (expectedCloud !== undefined && (previous?.content ?? null) !== (expectedCloud?.manifestText ?? null)) throw conflict();
+    const oldManifest = previous ? parseCloudChatManifest(chatPath, previous) : null;
+    const legacy = !previous ? await csCfShaOnly(chatPath, () => Gitee.getText(chatPath)) : null;
+    if (expectedCloud !== undefined && !previous && (legacy?.sha ?? null) !== (expectedCloud?.sha ?? null)) throw conflict();
+    if (!previous && msgLines.length < SEG_MIN_MSGS && new TextEncoder().encode(jsonlText).length < SEG_TARGET_BYTES) {
+        return Gitee.putText(chatPath, jsonlText, legacy?.sha, message);
+    }
+    const stamp = `${Date.now()}${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`;
+    const segs = splitChatSegmentsBySize(msgLines, SEG_TARGET_BYTES);
+    const parts = [];
+    let start = 0;
+    for (const [i, segment] of segs.entries()) {
+        const text = segment.join('\n');
+        const sha = await sha1Text(text);
+        const old = oldManifest?.parts[i];
+        const file = old?.sha === sha ? old.file : `${dir}${partFileName(stem, i, stamp)}`;
+        if (file !== old?.file) await Gitee.putText(file, text, undefined, `${message} part ${i + 1}`);
+        parts.push({ file, start, count: segment.length, sha });
+        start += segment.length;
+    }
+    const metaText = JSON.stringify(header);
+    const metaSha = await sha1Text(metaText);
+    const sameMeta = oldManifest?.metaSha === metaSha && oldManifest.metaFile;
+    const metaFile = sameMeta ? oldManifest.metaFile : `${stem}.meta.${stamp}.json`;
+    if (!sameMeta) await Gitee.putText(dir + metaFile, metaText, undefined, `${message} (meta)`);
+    const manifest = { v: 3, parts, total: msgLines.length, metaFile, metaSha, mtime: new Date().toISOString() };
+    const latest = await Gitee.getText(manifestPath);
+    if ((latest?.content ?? null) !== (previous?.content ?? null)) throw conflict();
+    if (!previous) {
+        const currentLegacy = await csCfShaOnly(chatPath, () => Gitee.getText(chatPath));
+        if ((currentLegacy?.sha ?? null) !== (legacy?.sha ?? null)) throw conflict();
+    }
+    const result = await Gitee.putText(manifestPath, JSON.stringify(manifest, null, 2), previous?.sha, `${message} (manifest)`);
+    // Clean only files belonging to the superseded snapshot after the new pointer is committed.
+    // Keep a legacy whole file if present so an interrupted conversion cannot lose it.
+    const used = new Set([...parts.map(part => part.file), dir + metaFile]);
+    const oldFiles = (oldManifest?.parts || []).map(part => part.file);
+    if (oldManifest?.metaFile) oldFiles.push(dir + oldManifest.metaFile);
+    for (const file of oldFiles) {
+        if (used.has(file)) continue;
+        try {
+            const old = await csCfShaOnly(file, () => Gitee.getText(file));
+            if (old) await Gitee.deleteFile(file, old.sha, 'clean previous chat segment');
+        } catch (error) { console.warn('[chat-sync] 已提交聊天，旧分段稍后可清理', error); }
+    }
+    return result;
+}
+
+async function getCloudChatSmart(chatPath, localMsgLines) {
+    return readCloudChatSnapshot(chatPath, localMsgLines);
+}
+
 
 // 清理分段副产物。keepParts=保留的有效段(null=全删, 短聊天降级时)；manifest 由调用方重写或这里删除
 async function __cleanupSegmentFiles(chatPath, keepParts) {
@@ -1353,9 +1391,10 @@ async function __cleanupSegmentFiles(chatPath, keepParts) {
         const keep = new Set((keepParts || []).map((x) => x.file.split('/').pop()));
         for (const e of entries) {
             if (e.type !== 'file') continue;
-            const isPart = e.name.startsWith(stem + '.p') && e.name.endsWith('.jsonl');
+            const isPart = e.name.startsWith(stem + '.p') && /^\d+\.jsonl$/i.test(e.name.slice(stem.length + 2));
             const isMf = e.name === stem + '.manifest.json';
-            if (!isPart && !isMf) continue;
+            const isMeta = e.name.startsWith(stem + '.meta') && /^(?:\.[0-9]+)?\.json$/i.test(e.name.slice(stem.length + 5));
+            if (!isPart && !isMf && !isMeta) continue;
             if (keepParts && isPart && keep.has(e.name)) continue;
             if (keepParts && isMf) continue; // manifest 由 putCloudChat 重写
             if (keepParts && e.name === stem + '.meta.json') continue; // 头部元数据文件由 putCloudChat 按指纹决定是否重传
@@ -1418,34 +1457,54 @@ function planPushTargets(charName, localFileNames) {
 //  - 分段聊天: X.p000.jsonl/X.p001.jsonl(+X.manifest.json/X.meta.json) → 折叠回 X
 //  - 排除 .manifest.json / .meta.json / 其它非 .jsonl 文件
 async function listCloudChatFiles(charName) {
-    const entries = await __cachedListEntries(`sync/${charName}/chats`).catch(() => []);
+    const entries = await __cachedListEntries(`sync/${charName}/chats`);
     const stems = new Set();
-    for (const e of entries) {
-        if (!e || e.type !== 'file') continue;
-        const n = String(e.name || '');
-        if (!/\.jsonl$/i.test(n)) continue;
-        const m = n.match(/^(.*)\.p\d+\.jsonl$/i);
-        stems.add(m ? m[1] : n.replace(/\.jsonl$/i, ''));
+    for (const entry of entries) {
+        if (entry?.type !== 'file') continue;
+        const name = String(entry.name || '');
+        if (/\.manifest\.json$/i.test(name)) stems.add(name.replace(/\.manifest\.json$/i, ''));
+        else if (/\.jsonl$/i.test(name) && !/\.p\d+\.jsonl$/i.test(name)) stems.add(name.replace(/\.jsonl$/i, ''));
     }
-    return [...stems].map((s) => s + '.jsonl');
+    return [...stems].map(stem => stem + '.jsonl');
 }
 // 把某条本地聊天文件名并入云端清单 sync/<角色>/chat-list.json（幂等增量）。
 // 「上传当前聊天」/ 自动上传只传一条，也必须维护清单 —— 否则其它设备“导入角色 / 拉全部聊天”枚举不到它。
-async function upsertCloudChatList(charName, localName, avatar = '') {
-    if (!charName || !localName) return;
-    const listPath = `sync/${charName}/chat-list.json`;
-    let files = [];
+async function mergeCloudChatList(charName, names) {
+    if (!charName || !names.length) return;
+    const path = `sync/${charName}/chat-list.json`;
+    let current = await Gitee.getText(path);
+    for (let attempt = 0; ; attempt++) {
+        const prior = current ? JSON.parse(current.content) : {};
+        if (current && !Array.isArray(prior?.files)) throw new Error('云端聊天列表损坏，聊天文件已单独保存');
+        const files = [...new Set([...(prior.files || []), ...names])];
+        if (current && files.length === prior.files.length) return;
+        try {
+            const sha = await Gitee.putText(path, JSON.stringify({ ...prior, files }, null, 2), current?.sha, 'chat list');
+            if (sha) settings.lastCloudSha[path] = sha;
+            return;
+        } catch (error) {
+            if (attempt > 0) throw error;
+            const latest = await Gitee.getText(path);
+            if ((latest?.content ?? null) === (current?.content ?? null)) throw error;
+            current = latest;
+        }
+    }
+}
+
+async function upsertCloudChatList(charName, cloudName, avatar = '') {
+    await mergeCloudChatList(charName, [cloudName]);
     try {
-        const cur = await Gitee.getText(listPath);
-        if (cur && cur.content) { const p = JSON.parse(cur.content); if (Array.isArray(p.files)) files = p.files.slice(); }
-    } catch { /* 清单不存在/损坏 → 重建 */ }
-    if (files.includes(localName)) return;
-    files.push(localName);
-    const sha = (await Gitee.getText(listPath).catch(() => null))?.sha;
-    await Gitee.putText(listPath, JSON.stringify({ files }, null, 2), sha, `chat list + ${localName}`);
-    settings.lastCloudSha[listPath] = (await Gitee.getText(listPath).catch(() => null))?.sha;
-    // 0.13.0：单条上传也记归属（否则同名卡导入时这条会被当成"归属未知"）
-    try { const cid = avatar ? await __cardIdForAvatar(charName, avatar) : ''; if (cid) await __chatOwnerSet(charName, String(localName).split('/').pop(), cid); } catch { }
+        const card = avatar ? await __cardIdForAvatar(charName, avatar) : '';
+        if (card) await __chatOwnerSet(charName, cloudName, card);
+    } catch (error) { console.warn('[chat-sync] 记录聊天归属失败', error); }
+}
+
+async function saveCloudChatCopy(charName, cloudPath, cloud, avatar) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const suffix = Math.random().toString(36).slice(2, 9);
+    const copyPath = cloudPath.replace(/\.jsonl$/i, `-另行保存-${stamp}-${suffix}.jsonl`);
+    await putCloudChat(copyPath, cloud.content, 'preserve cloud chat before conflict resolution', null);
+    await upsertCloudChatList(charName, copyPath.split('/').pop(), avatar);
 }
 
 // ===================== 角色级同步 =====================
@@ -2114,8 +2173,8 @@ async function getChatContentInfo(fileName, charName, avatarHint) {
     if (!Array.isArray(data)) return { text: '', apiLines: 0, headerLike: false, headerRaw: {} };
     // ST /api/chats/get 返回数组：首个是 header（含 chat_metadata/user_name/character_name），其余是消息。空文件/读不到 = []。
     const headerLike = !!(data[0] && typeof data[0] === 'object' && !('mes' in data[0]));
-    const headerObj = data[0] && typeof data[0] === 'object' ? data[0] : {};
-    const messages = data.slice(1).filter((m) => m && typeof m === 'object' && Object.keys(m).length > 0
+    const headerObj = headerLike ? data[0] : {};
+    const messages = data.slice(headerLike ? 1 : 0).filter((m) => m && typeof m === 'object' && Object.keys(m).length > 0
         && (m.mes !== undefined));
     const header = {
         user_name: 'unused',
@@ -2291,7 +2350,6 @@ async function csMapLimit(items, limit, fn) {
     const arr = Array.from(items || []);
     const out = new Array(arr.length);
     const n = Math.max(1, Math.min(Number(limit) || 1, arr.length || 1));
-    if (n <= 1) { for (let i = 0; i < arr.length; i++) out[i] = { v: await fn(arr[i], i) }; return out; }
     let next = 0;
     const worker = async () => {
         for (;;) {
@@ -2321,7 +2379,13 @@ async function readJobForPlan(plan, chatItems, charName, preDecisions, batchGuar
         return null;
     }
     if (!chatText) { __chatReadIssue(plan.localName, '读取为空(服务端没返回内容)'); return null; }
-    const cloud = await getCloudChat(p); // 分段感知: manifest 存在则拼装
+    const cloud = await getCloudChat(p).catch(error => { __chatReadIssue(plan.localName, error.message); return undefined; });
+    if (cloud === undefined) return null;
+    const preflight = preDecisions?.get(plan.localName);
+    if (preDecisions && (!preflight || preflight.error || preflight.revision !== __csCloudChatRevision(cloud))) {
+        __chatReadIssue(plan.localName, preflight?.error || '云端聊天在比对后有变化，请重试这条聊天');
+        return null;
+    }
     if (cloud) {
         const localMsgs = parseJsonlMessages(chatText);
         const cloudMsgs = parseJsonlMessages(cloud.content || '');
@@ -2350,7 +2414,7 @@ async function readJobForPlan(plan, chatItems, charName, preDecisions, batchGuar
             return null;
         }
         // 优先用锁外预扫的决策; 未预扫则用 batchGuard(批内不弹窗, 一律照 'overwrite' 覆盖) —— 并行阶段绝不现场弹多个窗
-        const decision = preDecisions ? (preDecisions.get(plan.localName) ?? 'skip') : await resolveUploadConflict(localMsgs, cloudMsgs, plan.localName, batchGuard);
+        const decision = preflight ? preflight.decision : await resolveUploadConflict(localMsgs, cloudMsgs, plan.localName, batchGuard);
         if (decision === 'skip' || String(decision).startsWith('skip_cloud') || decision === 'cancel') {
             if ((decision === 'skip' || String(decision).startsWith('skip_cloud')) && !plan.mapped) setLocalName(charName, p, plan.localName);
             if (decision === 'skip') __csMarkChatSynced(p);   // 这次核对=一致（identical）⇒ 记同步点（★0.13.47 统一走 __csMarkChatSynced）
@@ -2373,7 +2437,7 @@ function __csEmptyChatTake() { const n = __csEmptyChatSkipped; __csEmptyChatSkip
 function __chatReadIssuesText(issues) {
     const out = ['=== 一键云同步 · 聊天读取异常清单 ==='];
     out.push('插件版本: ' + PLUGIN_VERSION);
-    out.push('共 ' + issues.length + ' 条本地聊天没读到内容（云端原有内容均未被覆盖）：');
+    out.push('共 ' + issues.length + ' 条聊天读取失败（未覆盖云端原件）：');
     for (const it of issues) out.push('  - ' + it.chat + ' ｜' + it.reason);
     out.push('（把以上内容整段复制发给作者即可定位；若这些角色有同名卡，先确认插件版本 ≥0.13.7）');
     return out.join('\n');
@@ -2410,34 +2474,20 @@ async function exportChats(charName, chatItems, preDecisions = null, avatar = ''
         const { plan, p, text, cloudSha, cloud, decision } = job;
         doneCount++;
         if (plans.length > 1) { setStatus(`正在同步角色「${charName}」聊天：${doneCount}/${plans.length}…`); showBusy(doneCount, plans.length, `上传 ${charName}`, plan.localName); }
-        // save_elsewhere → 先【另行保存】：把云端当前内容另存到新云端路径(两边都留)，再覆盖为主
-        if (decision === 'save_elsewhere' && cloud) {
-            const backupPath = p.replace(/\.jsonl$/i, `-另行保存-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.jsonl`);
-            try {
-                const bakCloud = await Gitee.getText(backupPath);
-                await Gitee.putText(backupPath, cloud.content, bakCloud?.sha, `另行保存(上传冲突) ${plan.localName}`);
-                settings.lastCloudSha[backupPath] = (await Gitee.getText(backupPath)).sha;
-                setLocalName(charName, backupPath, String(backupPath).split('/').pop());
-            } catch (e) { console.warn('[chat-sync] 另行保存云端旧版失败', e); }
-        }
-        __csMarkChatSynced(p);   // ★0.13.45-badge→0.13.47：记住"这个聊天是哪一刻传上去的"（上传成功=同步点）——徽章零云请求判"本地是否又有新楼层"用
-        settings.lastCloudSha[p] = (await putCloudChat(p, text, `${decision === 'save_elsewhere' ? '另行保存后覆盖' : 'sync chat'} ${plan.localName}`)) || settings.lastCloudSha[p];
+        if (decision === 'save_elsewhere' && cloud) await saveCloudChatCopy(charName, p, cloud, avatar);
+        settings.lastCloudSha[p] = (await putCloudChat(p, text, `sync chat ${plan.localName}`, cloud)) || settings.lastCloudSha[p];
+        __csMarkChatSynced(p);
         if (!plan.mapped) setLocalName(charName, p, plan.localName); // 新聊天：绑定映射
         uploaded.push(plan.localName);
         return true;
     };
     {
         const __res = await csMapLimit(jobs, csWriteConc(), __writeJob);
-        const __err = (__res || []).find((r) => r && r.e);
-        if (__err) throw __err.e;   // 失败不静默：错误文案与串行同源，抛给上层汇总
+        for (const [i, result] of __res.entries()) {
+            if (result?.e) __chatReadIssue(jobs[i].plan.localName, result.e.message);
+        }
     }
-    // 2) 写清单（云端文件全集 = 所有映射过的云路径 + 本次新增；供拉取枚举）
-    const allCloudPaths = Object.keys(syncMapFor(charName));
-    const listNames = [...new Set(allCloudPaths.map((p) => p.split('/').pop()).filter(Boolean))];
-    const listPath = `sync/${charName}/chat-list.json`;
-    const listCloud = await Gitee.getText(listPath);
-    await Gitee.putText(listPath, JSON.stringify({ files: listNames }, null, 2), listCloud?.sha, 'chat list');
-    settings.lastCloudSha[listPath] = (await Gitee.getText(listPath)).sha;
+    await mergeCloudChatList(charName, Object.keys(syncMapFor(charName)).map(p => p.split('/').pop()).filter(Boolean));
     // 0.13.0 卡级归属：记下这些聊天属于哪张卡（同名卡各导各的，导入时不会串卡）
     try {
         const cid = avatar ? await __cardIdForAvatar(charName, avatar) : '';
@@ -2467,15 +2517,66 @@ function csReallyGenerating() {
     } catch { return __csGenerating; }
 }
 async function pushAuto() {
-    // 0.12.43: 自动推送最小间隔20s(用户实报'每说一句就弹冲突'——TT fork 会把每次消息/写盘都触发 CHAT_CHANGED 类事件, 连发导致冲突框叠框)
-    const now = Date.now();
-    if (now - (window.__csLastAutoPush || 0) < 20000) return;
-    window.__csLastAutoPush = now;
-    const charName = currentCharName();
-    if (!charName) return;
-    // 生成正文中暂缓自动上传（用户正在让 AI 写，聊天文件是半写入状态）
-    if (csReallyGenerating()) return;
-    await pushCurrentChat(); // 0.12.46 已移除'自动上传范围', 上传固定当前聊天
+    if (shouldAuto() && currentCharName() && !csReallyGenerating()) await pushCurrentChat();
+}
+
+function __csCurrentSyncTarget() {
+    const current = ctx();
+    const avatar = current.characters?.[current.characterId]?.avatar;
+    if (!avatar || !current.chatId || current.groupId) return '';
+    return JSON.stringify([avatar, current.chatId, settings.backend, settings.server, settings.owner, settings.repo, settings.cfUrl]);
+}
+
+const __csAutoPending = new Map();
+let __csAutoRunning = false;
+let __csLastAutoPush = null;
+let __csAutoOpenedTarget = '';
+
+function __csCancelPendingAuto(kind) {
+    const pending = __csAutoPending.get(kind);
+    if (pending) clearTimeout(pending.timer);
+    __csAutoPending.delete(kind);
+}
+
+function __csQueueAuto(kind, option, delay, target = __csCurrentSyncTarget()) {
+    if (!shouldAuto() || !settings[option] || !target) return;
+    // A chat-switch/first-render event must not jump ahead of a queued reply upload.
+    if (kind === 'push' && option !== 'autoSyncOnReply' && __csAutoPending.get(kind)?.option === 'autoSyncOnReply') return;
+    __csCancelPendingAuto(kind);
+    const pending = { target, option, timer: null };
+    __csAutoPending.set(kind, pending);
+    const run = async () => {
+        if (__csAutoPending.get(kind) !== pending) return;
+        if (pending.target !== __csCurrentSyncTarget() || !shouldAuto() || !settings[pending.option]) {
+            __csAutoPending.delete(kind);
+            return;
+        }
+        const pushWait = kind === 'push' && __csLastAutoPush?.target === target
+            ? Math.max(0, 20000 - (Date.now() - __csLastAutoPush.at)) : 0;
+        if (pushWait || __csAutoRunning || __csSyncBusy || window.__csConflictBusy || csReallyGenerating()) {
+            pending.timer = setTimeout(run, Math.max(pushWait, 800));
+            return;
+        }
+        __csAutoPending.delete(kind);
+        __csAutoRunning = true;
+        if (kind === 'push') __csLastAutoPush = { target, at: Date.now() };
+        try { await (kind === 'push' ? pushAuto() : pullAuto()); }
+        catch (error) {
+            console.warn('[chat-sync] 自动同步失败', error);
+            toastr.warning(`自动${kind === 'push' ? '上传' : '拉取'}失败：${error.message}`);
+        } finally { __csAutoRunning = false; }
+    };
+    pending.timer = setTimeout(run, delay);
+}
+
+function __csNoticeChatChange() {
+    const target = __csCurrentSyncTarget();
+    if (target === __csAutoOpenedTarget) return;
+    __csAutoOpenedTarget = target;
+    __csCancelPendingAuto('push');
+    __csCancelPendingAuto('pull');
+    __csQueueAuto('pull', 'autoSyncOnOpen', 350, target);
+    __csQueueAuto('push', 'autoSyncOnSwitch', settings.autoSyncOnOpen ? 600 : 350, target);
 }
 
 // 同步当前角色：卡 + (世界书) + 全部聊天（增量）
@@ -2509,14 +2610,14 @@ async function pushCurrentCharacter(charName, opts = {}) {
         const { uploaded, skipped } = await exportChats(name, chatItems, preDecisions, avatar);
         const readIssues = __chatReadIssuesTake();
         const emptySkipped = __csEmptyChatTake();   // ★0.13.46：真·空聊天（本机没有消息）——温和一句话，不吓人
-        const msg = `已同步角色「${label}」：卡 + ${worldName ? '世界书 + ' : ''}${uploaded.length} 个聊天已同步${skipped.length ? `，${skipped.length} 个已是最新` : ''}${emptySkipped ? `，另跳过 ${emptySkipped} 条空聊天（本机就没有消息）` : ''}${readIssues.length ? `，⚠ ${readIssues.length} 条聊天本地没读到内容（已跳过、云端未改动）` : ''} ✅`;
+        const msg = `已同步角色「${label}」：卡 + ${worldName ? '世界书 + ' : ''}${uploaded.length} 个聊天已同步${skipped.length ? `，${skipped.length} 个已是最新` : ''}${emptySkipped ? `，另跳过 ${emptySkipped} 条空聊天（本机就没有消息）` : ''}${readIssues.length ? `，⚠ ${readIssues.length} 条聊天读取失败或发生变化（已跳过）` : ''} ✅`;
         if (readIssues.length) { toastr.warning(msg, '部分聊天未上传', { timeOut: 12000 }); } else { toastr.success(msg); }
         if (readIssues.length) {
             // 单条异常不打扰阅读：挂机上传时也能事后查到是哪几条（整段可复制）
             try {
                 const txt = escapeHtml(__chatReadIssuesText(readIssues)).replace(/\n/g, '<br>');
-                await __csPopupChoice('⚠ 这些聊天没读到内容（可整段复制发给作者）',
-                    `以下 ${readIssues.length} 条本地聊天没读到内容，已跳过上传（<b>云端原有内容没有被覆盖</b>）：<br>` +
+                await __csPopupChoice('⚠ 这些聊天未上传',
+                    `以下 ${readIssues.length} 条聊天已跳过上传（<b>云端原有内容没有被覆盖</b>）：<br>` +
                     '<textarea readonly style="width:100%;height:180px;font-family:monospace;font-size:.72em;background:rgba(0,0,0,.25);color:var(--SmartThemeBodyColor,#ddd);border:1px solid var(--SmartThemeBorderColor,#444);border-radius:4px;padding:6px" onclick="this.select()">' + txt + '</textarea>',
                     [{ text: '知道了', result: 1, classes: ['popup-button-ok'] }], 1);
             } catch { }
@@ -3018,6 +3119,7 @@ async function pullCharacterChats(charName) {
     if (fileNameList.length === 0) { toastr.info(`云端没有 ${charName} 的聊天`); return; }
 
     let importedCount = 0, skipped = 0;
+    const unread = [];
     const greetConflicts = [];   // ★0.13.48-v2：开场白不是同一版（两边都已有楼层）的条目 —— 不静默：点名 + 留待用户逐条定夺
     const otherDiverged = [];    // ★0.13.48-v2：其余真分叉（各有各的楼层）—— 不静默但不弹框：点名一句"没自动动"
     let lastImportedFileName = null; // 最新成功导入的文件名（用于直接加载进当前楼层）
@@ -3033,16 +3135,20 @@ async function pullCharacterChats(charName) {
         // 云端没变 且 (本地无绑定 或 本地文件还在) → 无新东西可拉。
         // ⚠️ 本地绑定存在但文件没了 = 用户可能误删整条聊天 → 不跳过，走比对恢复
         const known0 = localNameOf(charName, p);
-        if (cloudSha && settings.lastCloudSha[p] === cloudSha && (!known0 || localNames.has(known0))) { skipped++; continue; }
+        if (cloudSha && settings.lastCloudSha[p] === cloudSha && known0 && localNames.has(known0)) { skipped++; continue; }
         // 本地已有 → 智能取回(只下载指纹不同的段); 没有 → 全量
         const knownLocal0 = localNameOf(charName, p);
         let cloud;
-        if (knownLocal0 && localNames.has(knownLocal0)) {
-            const localMsgs = await readLocalChatMsgs(avatar, knownLocal0).catch(() => null);
-            cloud = (Array.isArray(localMsgs) && localMsgs.length) ? await getCloudChatSmart(p, localMsgs) : await getCloudChat(p);
-            if (cloud && cloud.partial) console.log('[chat-sync] 智能取回:', JSON.stringify(cloud.partial));
-        } else cloud = await getCloudChat(p);
-        if (!cloud) continue;
+        try {
+            const local = knownLocal0 && localNames.has(knownLocal0)
+                ? await readLocalChatMsgs(avatar, knownLocal0).catch(() => null) : null;
+            cloud = local?.length ? await getCloudChatSmart(p, local) : await getCloudChat(p);
+            if (!cloud) throw new Error('云端找不到已列出的聊天');
+        } catch (error) {
+            unread.push(fileName);
+            console.warn('[chat-sync] 跳过无法完整读取的聊天', fileName, error);
+            continue;
+        }
         // 本地已有该聊天：先做内容级判断——“云端比本地多”则补回本地(恢复误删/少楼)，否则已最新跳过
         const knownLocal = localNameOf(charName, p);
         if (knownLocal && localNames.has(knownLocal)) {
@@ -3067,9 +3173,6 @@ async function pullCharacterChats(charName) {
             }
             continue;
         }
-        // 增量：云端 sha 与记忆一致 → 本机已最新，跳过（仅用于“本地还没有该文件”的新聊天加速）
-        const remembered = settings.lastCloudSha[p];
-        if (remembered && remembered === cloud.sha) { skipped++; continue; }
         // 补 ST 标准 jsonl header（首行须含 user_name/name/chat_metadata 否则导入报 Unsupported JSONL）
         const jsonlContent = ensureChatJsonlHeader(cloud.content, ctx().name1, ctx().name2);
         const blob = new Blob([jsonlContent], { type: 'application/octet-stream' });
@@ -3094,6 +3197,7 @@ async function pullCharacterChats(charName) {
     }
     saveSettingsDebounced();
     const __pullHead = `✅ 已拉取 ${charName} 的聊天：新增/更新 ${importedCount} 个${skipped ? `，已最新跳过 ${skipped} 个` : ''}`;
+    if (unread.length) toastr.warning(`有 ${unread.length} 条聊天未能完整读取，已跳过：${csShortList(unread)}`);
     if (greetConflicts.length) {
         // ★0.13.48-v2：不静默 —— 带警示色点名（措辞只说明"没自动动"，让用户逐条选）
         toastr.warning(`${__pullHead}，⚠ ${greetConflicts.length} 条开场白不是同一版（两边都已经聊过、没自动动）：${csShortList(greetConflicts)}——请点「导入当前聊天」逐条选一份`);
@@ -3171,26 +3275,28 @@ async function pushCurrentChat() {
     try {
         setStatus(`正在同步当前聊天…`);
         showBusy(0, 0, `上传 ${localName}`);
+        if (decision === 'save_elsewhere' && cloud) await saveCloudChatCopy(charName, p, cloud, curAvatar);
         let newSha;
         if (decision === 'new') {
-            newSha = await putCloudChat(p, chatText, `sync chat ${localName}`);
+            newSha = await putCloudChat(p, chatText, `sync chat ${localName}`, null);
         } else {
             const headerObj = cloud ? parseHeader(cloud.content || chatText) : {};
             const text = buildCloudUploadText(localMsgs, cloudMsgs, headerObj, decision);
-            newSha = await putCloudChat(p, text, `${decision === 'append' ? 'append' : 'sync chat'} ${localName}`);
+            newSha = await putCloudChat(p, text, `${decision === 'append' ? 'append' : 'sync chat'} ${localName}`, cloud);
         }
         settings.lastCloudSha[p] = newSha || settings.lastCloudSha[p]; // 分段时=manifest sha
         __csMarkChatSynced(p);   // ★0.13.47：单条上传成功=同步点（作者真机实报的"传完还显本地新"根因：这里原来只写 sha 不写锚点）
         setLocalName(charName, p, localName);
-        await upsertCloudChatList(charName, localName, curAvatar); // 单条/自动上传也补维护云端清单+卡级归属
+        await upsertCloudChatList(charName, p.split('/').pop(), curAvatar); // 单条/自动上传也补维护云端清单+卡级归属
         saveSettingsDebounced();
     hideBusy(); // 0.12.64: 内部成功路径也清浮层(自动上传 pushAuto 不走按钮 handler)
     setStatus('');
     toastr.success(`✅ 已同步当前聊天「${localName}」`);
-    } finally { __csReleaseBusy(); }
+    } finally { setStatus(''); __csReleaseBusy(); }
 }
 
 async function pullCurrentChat() {
+    const target = __csCurrentSyncTarget();
     if (!__csTryBusy()) { toastr.warning('已有同步在进行中，本次跳过，稍后再试'); return; }
     try {
     const charName = currentCharName();
@@ -3213,7 +3319,8 @@ async function pullCurrentChat() {
     } else {
         cloud = await getCloudChat(p);
     }
-    if (!cloud) { hideBusy(); setStatus(''); toastr.info('云端没有该聊天（可能没同步过）；请先同步或从云端导入'); return; }
+    if (__csCurrentSyncTarget() !== target) { toastr.info('聊天已切换，本次没有导入'); return; }
+    if (!cloud) { toastr.info('云端没有这条聊天，可以先在原设备上传'); return; }
     if (localHas) {
         // 0.12.69: 先把内存(可能刚删楼/改过)落盘——否则删楼后立刻拉取会读到旧文件, 误判"当前聊天已是最新"
         try { if (typeof c.saveChat === 'function') await c.saveChat(); } catch (e) { console.warn('[chat-sync] pull前保存失败', e); }
@@ -3270,6 +3377,7 @@ async function pullCurrentChat() {
         // 0.12.64d: 导入后直接加载进当前楼层(用户: 显示成功但楼层没出现, 要刷新才见)——复用 importCharFromCloud 的楼层加载
         const isTtPull = Boolean(window.__TAURITAVERN__ || window.__TAURITAVERN_MAIN_READY__);
         try {
+            if (__csCurrentSyncTarget() !== target) { toastr.success('已导入，保存在原角色的聊天列表'); return; }
             if (!isTtPull) {
                 const filenameNoExt = String(result[0]).replace(/\.jsonl$/i, '');
                 const cIdx = ctx().characterId;
@@ -3288,7 +3396,7 @@ async function pullCurrentChat() {
         hideBusy(); setStatus('');
         toastr.error('当前聊天导入失败');
     }
-    } finally { __csReleaseBusy(); }
+    } finally { setStatus(''); __csReleaseBusy(); }
 }
 
 // ===================== 工具 =====================
@@ -4040,7 +4148,7 @@ async function listCleanerRows(charName, avatarHint) {
         }
     } catch { }
     const byName = new Map();
-    for (const c of cloudEntries) if (c.type === 'file' && !/\.p\d{3}\.jsonl$/i.test(c.name) && !/\.manifest\.json$/i.test(c.name) && (!ownedSet || ownedSet.has(c.name))) byName.set(c.name, { cloudSize: c.size, where: 'cloud' });
+    for (const c of cloudEntries) if (c.type === 'file' && !/\.p\d+\.jsonl$/i.test(c.name) && !/\.manifest\.json$/i.test(c.name) && (!ownedSet || ownedSet.has(c.name))) byName.set(c.name, { cloudSize: c.size, where: 'cloud' });
     for (const l of localRows) {
         const e = byName.get(l.file_name);
         if (e) { e.local = l; e.where = 'both'; }
@@ -5660,24 +5768,24 @@ function buildCloudUploadText(localMsgs, cloudMsgs, headerObj, decision) {
 // 遍历所有聊天的云路径，对本地更新(local_superset/diverged)的逐条弹窗，把 decision 收集到 preDecisions Map。
 // decision 取值: 'skip'(一致/云端更新) | 'new'(云端无,直传) | 'overwrite' | 'append' | 'cancel'
 // 返回 void；调用方把 preDecisions 传给 exportChats 复用。
+function __csCloudChatRevision(cloud) {
+    return cloud ? (cloud.manifestText ?? cloud.sha) : null;
+}
+
 async function preResolveUploadConflicts(charName, chatItems, preDecisions, presetDecision = null, avatar = '') {
-    // presetDecision: 全量上传等串联场景预先定好的冲突策略('save_elsewhere'最安全=两边都留), 非空时不逐个弹窗
-    const batch = presetDecision
-        ? { applyAll: true, decision: presetDecision }
-        : { applyAll: false, decision: 'overwrite' }; // 批量：选「全部X」后 applyAll=true，后续沿用不再弹
-    const plans = planPushTargets(charName, chatItems.map((x) => x.file_name));
+    const batch = { applyAll: Boolean(presetDecision), decision: presetDecision || 'overwrite' };
+    const plans = planPushTargets(charName, chatItems.map(item => item.file_name));
     for (const plan of plans) {
-        const item = chatItems.find((x) => x.file_name === plan.localName);
-        if (!item) continue;
-        const chatText = await getChatContent(item.file_name, charName, avatar);
-        if (!chatText) { preDecisions.set(plan.localName, 'skip'); continue; }
-        const cloud = await getCloudChat(plan.path); // 分段感知
-        if (!cloud) { preDecisions.set(plan.localName, 'new'); continue; }
-        const localMsgs = parseJsonlMessages(chatText);
-        const cloudMsgs = parseJsonlMessages(cloud.content || '');
-        const decision = await resolveUploadConflict(localMsgs, cloudMsgs, plan.localName, batch);
-        preDecisions.set(plan.localName, decision);
-        if (decision === 'skip') { __csMarkChatSynced(plan.path); }   // 这次核对=一致（identical）⇒ 记同步点（★0.13.47 统一走 __csMarkChatSynced）
+        try {
+            const chatText = await getChatContent(plan.localName, charName, avatar);
+            if (!chatText) throw new Error('本机没读到这条聊天');
+            const cloud = await getCloudChat(plan.path);
+            const local = parseJsonlMessages(chatText);
+            const decision = cloud ? await resolveUploadConflict(local, parseJsonlMessages(cloud.content), plan.localName, batch) : 'new';
+            preDecisions.set(plan.localName, { decision, revision: __csCloudChatRevision(cloud) });
+        } catch (error) {
+            preDecisions.set(plan.localName, { error: error.message });
+        }
     }
 }
 
@@ -5918,8 +6026,8 @@ async function importCharFromCloud(charName, opts = {}) {
                 const cSha = shaMap.get(manifestPathOf(cloudPath)) || shaMap.get(cloudPath); // 分段以 manifest sha 为指纹
                 // 云端没变 且 本地文件还在(或从无绑定) → 跳过；本地绑定存在但文件没了 = 可能误删 → 不跳，走比对恢复
                 const knownC = localNameOf(charName, cloudPath);
-                if (cSha && settings.lastCloudSha[cloudPath] === cSha && (!knownC || localNames.has(knownC))) { alreadyCount++; continue; }
-                const cloud = await getCloudChat(cloudPath);
+                if (cSha && settings.lastCloudSha[cloudPath] === cSha && (knownC && localNames.has(knownC))) { alreadyCount++; continue; }
+                const cloud = await getCloudChat(cloudPath).catch(error => { console.warn('[chat-sync] 云端聊天读取失败', fileName, error); return null; });
                 if (!cloud) { readFail++; continue; }
                 // ── 待办A：先查本地是否已有同聊天，走「与双端实时同一套」冲突判定 + 聪明版合并（不重复新建文件）──
                 const resolved = await resolveCloudChatImport(charName, importAvatar, cloudPath, cloud, localNames);
@@ -6094,7 +6202,7 @@ async function importChatsTtNative(charName, cardAvatar) {
         }
         // 3) 逐个走 TT 手动导入同款流程（new FormData(表单) 而不是手动 set avatar/character_name）
         //    待办A：先对每条云端聊天查本地是否已有同聊天，走「与双端实时同一套」冲突判定 + 聪明版合并。
-        let alreadyCount = 0, updatedCount = 0;
+        let alreadyCount = 0, updatedCount = 0, readFail = 0;
         let localNames = new Set();
         try {
             const cs = await fetch('/api/characters/chats', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ avatar_url: cardAvatar + '.png' }) });
@@ -6108,9 +6216,9 @@ async function importChatsTtNative(charName, cardAvatar) {
             const cSha = shaMap.get(manifestPathOf(p)) || shaMap.get(p); // 分段以 manifest sha 为指纹
             // 云端没变 且 本地文件还在(或从无绑定) → 跳过；本地绑定存在但文件没了 = 可能误删 → 不跳，走比对恢复
             const knownT = localNameOf(charName, p);
-            if (cSha && settings.lastCloudSha[p] === cSha && (!knownT || localNames.has(knownT))) { alreadyCount++; continue; }
-            const cloud = await getCloudChat(p);
-            if (!cloud) continue;
+            if (cSha && settings.lastCloudSha[p] === cSha && (knownT && localNames.has(knownT))) { alreadyCount++; continue; }
+            const cloud = await getCloudChat(p).catch(error => { console.warn('[chat-sync] 云端聊天读取失败', fileName, error); return null; });
+            if (!cloud) { readFail++; continue; }
             // 待办A：冲突判定 + 聪明版合并（identical/local_superset → 跳过；cloud_superset → 云端新楼层写回本地已有文件；diverged → 弹窗）
             const resolved = await resolveCloudChatImport(charName, cardAvatar, p, cloud, localNames);
             if (resolved.action === 'skip' || resolved.action === 'skip_local') { alreadyCount++; settings.lastCloudSha[p] = cloud.sha || cSha; if (resolved.reason === 'identical') __csMarkChatSynced(p); continue; }   // ★0.13.47：只有 identical 才算同步点
@@ -6143,6 +6251,7 @@ async function importChatsTtNative(charName, cardAvatar) {
                 console.warn('[chat-sync] TT 聊天落盘失败', fileName, saveRes.status);
             }
         }
+        if (readFail) toastr.warning(`${readFail} 条聊天未能完整读取，已跳过`);
     } catch (e) { console.warn('[chat-sync] TT 导入失败', e); }
     // ⚠️ 修复「Chat not found」根因：TT 批量导入(noJump)后，本地角色 .chat 指的可能是
     //   幻影名(旧导入残留/空 → script.js:1307 浅索引对无 .chat 角色自动生成"名-时间戳"幻影) → TT 打开即"Chat not found"。
@@ -7754,7 +7863,7 @@ function wirePanelEvents() {
                         if (stem && !stem.startsWith('.')) {
                             e.chatStems.add(stem);
                             if (rest.endsWith('.manifest.json')) { e.chats.push({ rest, sha: f.sha }); e.chatMan[stem] = true; e.chatManPath[stem] = f.path; }
-                            else if (/\.p\d{3}\.jsonl$/.test(rest)) { e.chatParts[stem] = (e.chatParts[stem] || 0) + 1; e.chatSeg[stem] = (e.chatSeg[stem] || 0) + 1; }
+                            else if (/\.p\d+\.jsonl$/.test(rest)) { e.chatParts[stem] = (e.chatParts[stem] || 0) + 1; e.chatSeg[stem] = (e.chatSeg[stem] || 0) + 1; }
                             else if (/\.jsonl$/.test(rest)) { e.chatParts[stem] = (e.chatParts[stem] || 0) + 1; e.chatWhole[stem] = true; e.chatPath[stem] = f.path; }   // ★0.13.45-badge：整文件聊天记下真实云路径（徽章方向记忆的键）
                         }
                     }
@@ -8597,7 +8706,7 @@ function wirePanelEvents() {
         const hasCloudChats = async (nm) => {
             try {
                 const es = await Gitee.listEntries(`sync/${nm}/chats`).catch(() => []);
-                return es.some((e) => e.type === 'file' && /\.jsonl$/i.test(e.name) && !/\.p\d{3}\.jsonl$/i.test(e.name) && !/\.manifest\.json$/i.test(e.name));
+                return es.some((e) => e.type === 'file' && /\.jsonl$/i.test(e.name) && !/\.p\d+\.jsonl$/i.test(e.name) && !/\.manifest\.json$/i.test(e.name));
             } catch { return false; }
         };
         const cloudKeep = [];
@@ -11677,7 +11786,7 @@ function injectSettingsCss() {
 
 // ===================== 自动同步触发 =====================
 // 是否具备自动能力（已配置连接即可；具体行为由各开关 autoSyncOnOpen/autoSyncOnSwitch/autoSyncOnSend/autoSyncOnReply 独立控制）
-function shouldAuto() { return settings.token; }
+function shouldAuto() { return csConfigured(); }
 
 // 实时更新面板里的"当前角色/绑定世界书"显示 + 切换"当前角色操作"vs"云端导入"入口（按是否打开角色）
 function updateCurrentCharDisplay() {
@@ -11716,33 +11825,21 @@ function __genEnd() {
     try { document.body.classList.remove('cs-gen-active'); } catch { }
     __clearGenWatchdog();
 }
-eventSource.on(event_types.GENERATION_STARTED, __genStart);
-// 0.12.44 事件节点: 新一轮生成开始 → 作废上一轮挂起的"回复完上传"(重roll/截断不误传)
-eventSource.on(event_types.GENERATION_STARTED, () => { if (window.__csAutoReplyT) { clearTimeout(window.__csAutoReplyT); window.__csAutoReplyT = null; } });
+eventSource.on(event_types.GENERATION_STARTED, () => {
+    __genStart();
+    if (__csAutoPending.get('push')?.option === 'autoSyncOnReply') __csCancelPendingAuto('push');
+});
 eventSource.on(event_types.GENERATION_ENDED, () => {
     __genEnd();
-    try { __csHealStuckSwipeHide(true); } catch { }   // ★0.13.61 生成一结束就把酒馆可能卡住的"隐藏全部滑动按钮"治掉（原生箭头也跟着回来）
-    if (!shouldAuto() || !settings.autoSyncOnReply || !currentCharName()) return;
-    if (window.__csAutoReplyT) clearTimeout(window.__csAutoReplyT);
-    // 挂起N秒(0.12.100 可填, 默认20): 期间若又重roll(新的STARTED)则取消; N秒内没有 → 上传当前聊天
-    const replyWait = Math.min(600, Math.max(1, Math.round(Number(settings.autoSyncReplyWaitSec) || 20))) * 1000;
-    window.__csAutoReplyT = setTimeout(() => { window.__csAutoReplyT = null; pushAuto().catch((e) => console.warn('[chat-sync] 回复完自动上传失败', e)); }, replyWait);
+    try { __csHealStuckSwipeHide(true); } catch { }
+    const wait = Math.min(600, Math.max(1, Math.round(Number(settings.autoSyncReplyWaitSec) || 20))) * 1000;
+    __csQueueAuto('push', 'autoSyncOnReply', wait);
 });
 eventSource.on(event_types.GENERATION_STOPPED, __genEnd);
-// 0.12.44 事件节点: 用户发送消息后上传当前聊天
-eventSource.on(event_types.MESSAGE_SENT, () => {
-    if (!shouldAuto() || !settings.autoSyncOnSend || !currentCharName()) return;
-    pushAuto().catch((e) => console.warn('[chat-sync] 发送后自动上传失败', e));
-});
-
-// 打开角色（聊天切换）时：自动拉取 + 更新当前角色显示
+eventSource.on(event_types.MESSAGE_SENT, () => __csQueueAuto('push', 'autoSyncOnSend', 500));
 eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
     updateCurrentCharDisplay();
-    if (!shouldAuto() || !settings.autoSyncOnOpen) return;
-    if (!currentCharName()) return;
-    setTimeout(() => {
-        pullAuto().catch((e) => console.warn('[chat-sync] 自动拉取失败', e));
-    }, 1500); // 等楼层渲染完
+    __csNoticeChatChange();
 });
 
 // 切换角色/聊天时自动推送（增量）+ 更新显示
@@ -11754,16 +11851,8 @@ eventSource.on(event_types.CHAT_DELETED, () => {
     } catch { }
 });
 eventSource.on(event_types.CHAT_CHANGED, () => {
-    // 0.12.101 分叉/切聊天也取消"回复完自动上传"挂起: 用户点「新分支」(mes_create_branch→branchChat→openCharacterChat)
-    //   会复制楼层打开新聊天并 emit CHAT_CHANGED, 但不发 GENERATION_STARTED——若挂起照走, 20秒后 pushAuto 会把
-    //   刚分叉出的旧内容当"回复完"传上去。切聊天=上一轮回复上下文作废, 与重roll同取消。
-    if (window.__csAutoReplyT) { clearTimeout(window.__csAutoReplyT); window.__csAutoReplyT = null; }
     updateCurrentCharDisplay();
-    if (!shouldAuto() || !settings.autoSyncOnSwitch) return;
-    if (!currentCharName()) return;
-    setTimeout(() => {
-        pushAuto().catch((e) => console.warn('[chat-sync] 切换自动推送失败', e));
-    }, 200);
+    __csNoticeChatChange();
 });
 
 // ===================== 斜杠命令 =====================
