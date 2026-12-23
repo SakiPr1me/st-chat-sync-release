@@ -6,11 +6,11 @@
 //   - P1: User 人设上传/备份/下载读取云端 .meta.json 不再吞掉网络错误（防止弱网把人设名/描述覆盖成空）；
 //   - P1: 酒馆助手脚本上传/删云端不再把网络异常吞成 404。
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.1';
-import { gitBlobSha, jsonStableString, safeName as __safeName } from '../shared/codec.js?b=0.15.1';
-import { PLUGIN_VERSION, CONFIG_KEEP_KEYS } from '../shared/state.js?b=0.15.1';
-import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.1';
-import { humanBytes } from './cleaner.js?b=0.15.1';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.2';
+import { gitBlobSha, jsonStableString, safeName as __safeName } from '../shared/codec.js?b=0.15.2';
+import { PLUGIN_VERSION, CONFIG_KEEP_KEYS } from '../shared/state.js?b=0.15.2';
+import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.2';
+import { humanBytes } from './cleaner.js?b=0.15.2';
 
 export const CONN_PRESET_GROUPS = [
     { key: 'openai_settings', apiId: 'openai', label: '预设', cloudDir: 'config-sync/connections/openai' },
@@ -1613,60 +1613,68 @@ export function createConfigItemsAdapter(deps) {
         window.__extMeta = window.__extMeta || {};
         window.__extType = window.__extType || {};
         const sname = String(full).split('/').pop();
+        let manifestHomeUrl = '';
         const jobs = [];
-        if (!window.__extDisplayBy[sname]) {
-            jobs.push(fetch(`/scripts/extensions/${full}/manifest.json`, { cache: 'no-store' })
-                .then((r) => (r.ok ? r.json() : null))
-                .then((m) => { if (m && m.display_name) window.__extDisplayBy[sname] = String(m.display_name); })
-                .catch(() => { }));
-        }
+        jobs.push(fetch(`/scripts/extensions/${full}/manifest.json`, { cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((m) => {
+                if (m && m.display_name) window.__extDisplayBy[sname] = String(m.display_name);
+                // 若为手动解压开源插件（无 .git），仅当 homePage 是干净的 GitHub/Gitee/GitLab 仓库根链接时作兜底来源
+                const hp = String((m && m.homePage) || '').trim();
+                if (hp) {
+                    try {
+                        const u = new URL(hp);
+                        const seg = u.pathname.split('/').filter(Boolean);
+                        if (
+                            (u.protocol === 'https:' || u.protocol === 'http:')
+                            && /^(github\.com|www\.github\.com|gitee\.com|gitlab\.com)$/i.test(u.hostname)
+                            && seg.length === 2
+                        ) {
+                            manifestHomeUrl = `${u.protocol}//${u.hostname.replace(/^www\./i, '')}/${seg[0]}/${seg[1].replace(/\.git$/i, '')}`;
+                        }
+                    } catch { }
+                }
+            })
+            .catch(() => { }));
         if (!window.__extMeta[full] || !window.__extMeta[full].url) {
-            // URL 获取三级: ①按type查version → ②反着再试 → ③读扩展目录 .git/config 的 remote url
-            // (TT fork: discover 把数据目录报为 global, 但 version 只查 public——后装扩展必定 404;
-            //  官方为扩展目录开了静态读取(users.js createExtensionsRouteHandler), .git/config 可直接拿到 remote url, 实测 TT 全局类扩展 200)
-            const gFirst = window.__extType[full] === 'global';
-            const nmFull = full, nmPure = String(full).split('/').pop();
-            const combos = gFirst
-                ? [{ n: nmFull, g: true }, { n: nmFull, g: false }, { n: nmPure, g: true }, { n: nmPure, g: false }]
-                : [{ n: nmFull, g: false }, { n: nmPure, g: false }, { n: nmFull, g: true }, { n: nmPure, g: true }];
-            const fetchConfigUrl = async () => {
+            // ★0.15.2：改为优先纯本地静态读取 .git/config 与 .git/HEAD（零 /api/extensions/version、零 git fetch、零 TT 后端红框报错！）
+            // 旧版先循环 4 组 /api/extensions/version（global true/false + full/pure）：
+            //   1) global 不匹配必触发 TT 后端红框「Extension not found」；
+            //   2) global 匹配会触发服务端 git fetch origin，在无代理/GitHub 超时时触发 TT 后端红框「Could not establish a secure connection / timed out / Network request failed」；
+            //   3) 失败后还会继续跑完剩余组合，单插件连弹 4 条红框！
+            const fetchLocalGitMeta = async () => {
                 try {
                     const r = await fetch(`/scripts/extensions/${full}/.git/config`, { cache: 'no-store' });
-                    if (!r.ok) return { url: '', err: 'HTTP ' + r.status + '(无.git/config)' };
+                    if (!r.ok) return { url: '', branch: '', err: 'HTTP ' + r.status + '(无.git/config)' };
                     const cfg = await r.text();
                     const m = String(cfg).match(/\[remote\s+"?origin"?\][\s\S]*?url\s*=\s*(\S+)/i);
-                    if (m) return { url: m[1].trim(), err: '' };
-                    return { url: '', err: '有.git但无origin remote' };
-                } catch (e) { return { url: '', err: String((e && e.message) || e).slice(0, 80) }; }
+                    if (!m) return { url: '', branch: '', err: '有.git但无origin remote' };
+                    let branch = '';
+                    try {
+                        const rh = await fetch(`/scripts/extensions/${full}/.git/HEAD`, { cache: 'no-store' });
+                        if (rh.ok) {
+                            const headTxt = String(await rh.text()).trim();
+                            const bm = headTxt.match(/^ref:\s*refs\/heads\/(.+)$/);
+                            if (bm) branch = bm[1].trim();
+                        }
+                    } catch { }
+                    return { url: m[1].trim(), branch, err: '' };
+                } catch (e) { return { url: '', branch: '', err: String((e && e.message) || e).slice(0, 80) }; }
             };
             jobs.push((async () => {
-                let firstErr = '';
-                const tryVersion = async (nm, g) => {
-                    const r = await fetch('/api/extensions/version', {
-                        method: 'POST', headers: getRequestHeaders(),
-                        body: JSON.stringify({ extensionName: nm, global: g }),
-                    });
-                    if (!r.ok) { firstErr = 'HTTP ' + r.status + ' ' + (await r.text().catch(() => '')).slice(0, 50); return null; }
-                    const v = await r.json();
-                    const url = String(v.remoteUrl || '');
-                    if (url) return { url, branch: String(v.currentBranchName || ''), commit: String(v.currentCommitHash || ''), upToDate: !!v.isUpToDate, err: '' };
-                    firstErr = '版本查询200但remoteUrl为空';
-                    return null;
-                };
-                for (const c of combos) {
-                    try { const got = await tryVersion(c.n, c.g); if (got) { window.__extMeta[full] = got; return; } }
-                    catch (e2) { if (!firstErr) firstErr = String((e2 && e2.message) || e2).slice(0, 90); }
-                }
-                // version 全灭 → .git/config 兜底
-                const cf = await fetchConfigUrl();
+                const cf = await fetchLocalGitMeta();
                 if (cf.url) {
-                    window.__extMeta[full] = { url: cf.url, branch: '', commit: '', err: '' };
+                    window.__extMeta[full] = { url: cf.url, branch: cf.branch || '', commit: '', err: '' };
                 } else {
-                    window.__extMeta[full] = { url: '', branch: '', commit: '', err: (firstErr ? firstErr + ' 且 ' : '') + cf.err };
+                    window.__extMeta[full] = { url: '', branch: '', commit: '', err: cf.err || '无.git/config' };
                 }
             })().catch(() => { }));
         }
         await Promise.all(jobs);
+        // .git/config 没拿到 URL 时，再用 manifest.json 的干净仓库 homePage 兜底（手动解压开源插件也能自动记录来源链接）
+        if ((!window.__extMeta[full] || !window.__extMeta[full].url) && manifestHomeUrl) {
+            window.__extMeta[full] = { url: manifestHomeUrl, branch: '', commit: '', err: '' };
+        }
         return window.__extMeta[full] || {};
     }
     async function __extMetaFillAsync() {

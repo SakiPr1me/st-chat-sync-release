@@ -1,8 +1,8 @@
 // st-chat-sync / src/transport/cf-backend.js
 // Isolated Cloudflare Pages/D1 compatibility adapter (zero DOM dependency).
 
-import { SyncError, recordDiag, recordNetStat } from '../shared/errors.js?b=0.15.1';
-import { b64Encode, b64Decode, bytesToB64 } from '../shared/codec.js?b=0.15.1';
+import { SyncError, recordDiag, recordNetStat } from '../shared/errors.js?b=0.15.2';
+import { b64Encode, b64Decode, bytesToB64 } from '../shared/codec.js?b=0.15.2';
 
 export const CF_NET = { stallMs: 20000, capMs: 120000, maxTry: 3, waitMinMs: 1000, waitMaxMs: 3000 };
 

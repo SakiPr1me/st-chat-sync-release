@@ -2,9 +2,9 @@
 // 云端命名空间：worldbooks/<书名>.json （与绑卡世界书 sync/<角色>/world.json 分开）
 // 绑定卡的世界书 = 任一角色卡 data.extensions.world 引用过的 → 跳过，由角色包管理。
 
-import { gitBlobSha, jsonStableString } from '../shared/codec.js?b=0.15.1';
-import { recordDiag } from '../shared/errors.js?b=0.15.1';
-import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.1';
+import { gitBlobSha, jsonStableString } from '../shared/codec.js?b=0.15.2';
+import { recordDiag } from '../shared/errors.js?b=0.15.2';
+import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.2';
 
 export function skipLocalWorldbook(fail, failReasons, name, reason) {
     fail.push(name);
@@ -519,6 +519,18 @@ export function createHostWorldbookIO(deps) {
     async function __csReadHostWorld(name, opts = {}) {
         const syncCache = opts.syncCache !== false;
         if (!name) return { status: 'missing', reason: 'empty_name' };
+        // ★0.15.2：先查 /api/worldinfo/list 确认精确 file_id 是否在盘：
+        // - 明确 missing 时直接返回 missing 并清缓存（不发 /api/worldinfo/get，避免 TT 对不存在的外置世界书弹红框「World info file doesn't exist」）；
+        // - 命中大小写变体直接按 case_variant_conflict 拦截，绝不误读同名异大小写文件；
+        // - 列表不可用（unconfirmed）时回落一次 GET₁：若读到非空合法书仍判 ok，读到空壳则继续保守判 unconfirmed（绝不误传占位空壳）。
+        const l0 = await __csCheckHostWorldExistsInList(name);
+        if (l0.state === 'missing') {
+            if (syncCache) __csSyncWorldInfoCache(name, null);
+            return { status: 'missing', reason: 'not_in_host_list' };
+        }
+        if (l0.state === 'case_variant') {
+            return { status: 'unconfirmed', reason: 'case_variant_conflict', caseVariants: l0.variants };
+        }
         const g1 = await __csFetchHostWorldOnce(name);
         if (!g1.ok) {
             return { status: 'unconfirmed', reason: g1.reason, ...(g1.httpStatus !== undefined ? { httpStatus: g1.httpStatus } : {}) };
@@ -527,7 +539,10 @@ export function createHostWorldbookIO(deps) {
             if (syncCache) __csSyncWorldInfoCache(name, g1.data);
             return { status: 'ok', data: g1.data, text: JSON.stringify(g1.data), isEmpty: false };
         }
-        // 疑似 ST allowDummy=true 占位空壳 ⇒ 执行 LIST₁ → GET₂ → LIST₂ 夹核，杜绝把占位空壳与后建文件或大小写变体混为一谈！
+        if (l0.state !== 'exists') {
+            return { status: 'unconfirmed', reason: l0.reason };
+        }
+        // 疑似 ST allowDummy=true 占位空壳或合法空书 ⇒ 执行 LIST₁ → GET₂ → LIST₂ 夹核，杜绝把占位空壳与后建文件或大小写变体混为一谈！
         const l1 = await __csCheckHostWorldExistsInList(name);
         if (l1.state === 'missing') {
             if (syncCache) __csSyncWorldInfoCache(name, null);

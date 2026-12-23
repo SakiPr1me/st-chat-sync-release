@@ -1,7 +1,7 @@
 // st-chat-sync / src/core/chat-merge.js
 // Pure floor-level & tail-swipe chat merge engine (zero DOM / Popup / fetch dependency).
 
-import { jsonStableString } from '../shared/codec.js?b=0.15.1';
+import { jsonStableString } from '../shared/codec.js?b=0.15.2';
 
 export function parseJsonlMessages(jsonlText) {
     const out = [];

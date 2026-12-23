@@ -19,8 +19,8 @@
 //      when disabled, on non-GitHub backends, on empty 0-commit repositories, or when a single
 //      object exceeds hard transaction bounds (GH_BATCH_LARGE_MAX_FILES / GH_BATCH_LARGE_MAX_BYTES).
 
-import { SyncError, recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.1';
-import { b64Encode, b64Decode, gitBlobSha } from '../shared/codec.js?b=0.15.1';
+import { SyncError, recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.2';
+import { b64Encode, b64Decode, gitBlobSha } from '../shared/codec.js?b=0.15.2';
 
 export const GH_BATCH_MAX_FILES = 20;
 export const GH_BATCH_MAX_BYTES = 16 * 1024 * 1024;

@@ -1,22 +1,22 @@
 // 设置面板 UI 渲染、差异徽章、云端占用、连接槽位管理、事件接线与一键脱敏诊断入口
 // 保持全部原有交互、DOM ID 与 #cs_pull_sel / #cs_pull_all 按钮覆盖授权语义。
 
-import { createSelfUpdater } from '../../self-update.js?b=0.15.1';
-import { recordDiag } from '../shared/errors.js?b=0.15.1';
-import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.1';
+import { createSelfUpdater } from '../../self-update.js?b=0.15.2';
+import { recordDiag } from '../shared/errors.js?b=0.15.2';
+import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.2';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION,
     CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH,
-} from '../shared/state.js?b=0.15.1';
-import { __csCfApiMsg } from '../transport/interface.js?b=0.15.1';
-import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.1';
-import { __csFloorCount } from '../core/chat-merge.js?b=0.15.1';
-import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.1';
-import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.1';
+} from '../shared/state.js?b=0.15.2';
+import { __csCfApiMsg } from '../transport/interface.js?b=0.15.2';
+import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.2';
+import { __csFloorCount } from '../core/chat-merge.js?b=0.15.2';
+import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.2';
+import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.2';
 import {
     CONN_PRESET_GROUPS, THEME_CLOUD_DIR, REGEX_CLOUD_DIR, API_CLOUD_DIR,
-} from '../adapters/config-items.js?b=0.15.1';
-import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.1';
+} from '../adapters/config-items.js?b=0.15.2';
+import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.2';
 
 export function createPanelUi(deps) {
     const {
@@ -1067,7 +1067,7 @@ export function createPanelUi(deps) {
                                 const ch = lAvatar ? __charByAvatar(lAvatar) : null;
                                 try {
                                     if (lAvatar && side) {
-                                        const b64 = await getCharacterCardB64(name, lAvatar);
+                                        const b64 = await getCharacterCardB64(name, lAvatar, { preferRaw: true });
                                         if (b64) {
                                             const clean = String(b64).replace(/\s/g, '');
                                             const bin = atob(clean);
@@ -1315,8 +1315,8 @@ export function createPanelUi(deps) {
                 }, true);
             });
         })();
-        // 面板初始化后填充一次角色多选列表
-        if (window.__renderRoleMultiList) window.__renderRoleMultiList();
+        // 0.15.2：不再在启动时主动扫描全部角色卡（避免一开 TT 就后台触发大量 /api/characters/export 与云端请求）；
+        // 角色多选列表由下方 card:roles（展开「其它聊天 / 角色」卡片）按需懒加载。
         // 平台选择(Gitee/GitHub/GitLab/自建CF)即时生效并保存
         $('cs_platform')?.addEventListener('change', () => {
             const v = String($('cs_platform').value || '').trim();
@@ -2742,9 +2742,7 @@ export function createPanelUi(deps) {
                 showBusy(0, 0, '更新扩展 ' + String(full).split('/').pop() + '…');
                 const pure2 = String(full).split('/').pop();
                 const gFirst2 = (window.__extType && window.__extType[full]) === 'global';
-                const combos2 = gFirst2
-                    ? [{ n: full, g: true }, { n: full, g: false }, { n: pure2, g: true }, { n: pure2, g: false }]
-                    : [{ n: full, g: false }, { n: pure2, g: false }, { n: full, g: true }, { n: pure2, g: true }];
+                const combos2 = [{ n: pure2, g: gFirst2 }, { n: pure2, g: !gFirst2 }];
                 const tryUpd = async (c) => {
                     const r2 = await fetch('/api/extensions/update', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ extensionName: c.n, global: c.g }) });
                     if (r2.status === 404) return null;
@@ -2928,7 +2926,7 @@ export function createPanelUi(deps) {
                 showBusy(i + 1, sel.length, '更新拓展 ' + pure + '…', pure);
                 try {
                     const gF = (window.__extType && window.__extType[full]) === 'global';
-                    const combos = [{ n: full, g: gF }, { n: full, g: !gF }, { n: pure, g: gF }, { n: pure, g: !gF }];
+                    const combos = [{ n: pure, g: gF }, { n: pure, g: !gF }];
                     let done = false;
                     for (const c of combos) {
                         const r = await fetch('/api/extensions/update', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ extensionName: c.n, global: c.g }) });

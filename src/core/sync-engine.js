@@ -1,7 +1,7 @@
 // 统一同步调度状态机（零 DOM 依赖，支持纯 Node 单测与浏览器 ESM 双运行）
 // 职责：全局令牌互斥锁、防重入与防跨聊串写的会话纪元取消令牌（防 A→B→A 竞态）、
 //       生成中 watchdog 守卫、自动同步队列调度、受控并发工具 csMapLimit、读取异常汇总器。
-import { recordDiag } from '../shared/errors.js?b=0.15.1';
+import { recordDiag } from '../shared/errors.js?b=0.15.2';
 
 export const UPLOAD_CONCURRENCY = 1;
 export const CS_CF_WRITE_CONCURRENCY = 4;

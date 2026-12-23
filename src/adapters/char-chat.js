@@ -1,23 +1,23 @@
 // 角色卡 + 绑定世界书 + 聊天同步编排适配器（含大卡分块、版本化不可变发布/恢复、整包与选中导入、TT 原生导入、单聊/全角色编排）
 // 完整保留关口①（15 轮）与关口②（21 轮）独立审计验收通过的全部并发、恢复与防污染保护机制。
 
-import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.1';
+import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.2';
 import {
     gitBlobSha, jsonStableString, stripCardRuntime as __csStripCardRuntime,
-} from '../shared/codec.js?b=0.15.1';
-import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.1';
-import { manifestPathOf } from '../core/chat-storage.js?b=0.15.1';
+} from '../shared/codec.js?b=0.15.2';
+import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.2';
+import { manifestPathOf } from '../core/chat-storage.js?b=0.15.2';
 import {
     parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, classifyChatDiff, __csAdoptCloudGreeting,
     decideImportMerge, mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from '../core/chat-merge.js?b=0.15.1';
+} from '../core/chat-merge.js?b=0.15.2';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, entryPath as __entryPath,
     cardFileOf as __cardFileOf, entryOf as __entryOf, cardShaOfB64 as __cardShaOfB64,
-} from '../core/card-identity.js?b=0.15.1';
-import { csMapLimit } from '../core/sync-engine.js?b=0.15.1';
-import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.1';
+} from '../core/card-identity.js?b=0.15.2';
+import { csMapLimit } from '../core/sync-engine.js?b=0.15.2';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.2';
 
 export const CARD_CHUNK_CHARS = 640 * 1024; // base64 字符数/块(API body 限额内，非 GitHub 单文件上限)
 export const GITHUB_CARD_SINGLE_MAX_BYTES = 16 * 1024 * 1024; // GitHub 单文件原始二进制上限（16 MiB）
@@ -2983,9 +2983,47 @@ export function createCharChatAdapter(deps) {
         return single; // null 或 {b64, sha}
     }
 
-    async function getCharacterCardB64(charName, avatarHint) {
+    // 直接读取磁盘原图 PNG（/characters/<avatar>），校验 8 字节 PNG 文件头；
+    // 用于角色列表只读比对及 TT 上「仅内嵌世界书、无独立 worlds/<名>.json」的角色卡，避免触发 TT 后端 /api/characters/export 的红框报错。
+    async function __readRawCardPngB64(avatar) {
+        try {
+            const r = await fetch(`/characters/${encodeURIComponent(avatar)}`, { cache: 'no-store' });
+            if (!r.ok) return null;
+            const buf = await r.arrayBuffer();
+            const u8 = new Uint8Array(buf);
+            if (
+                u8.length < 24
+                || u8[0] !== 0x89 || u8[1] !== 0x50 || u8[2] !== 0x4E || u8[3] !== 0x47
+                || u8[4] !== 0x0D || u8[5] !== 0x0A || u8[6] !== 0x1A || u8[7] !== 0x0A
+            ) {
+                return null;
+            }
+            return await blobToBase64(new Blob([u8], { type: 'image/png' }));
+        } catch {
+            return null;
+        }
+    }
+
+    async function getCharacterCardB64(charName, avatarHint, opts = {}) {
         const avatar = getAvatarFor(charName, avatarHint);
         if (!avatar) throw new Error('无法解析角色头像，找不到角色「' + charName + '」');
+        let tryRaw = Boolean(opts && opts.preferRaw);
+        if (!tryRaw) {
+            try {
+                const ch = __charByAvatar(avatar)
+                    || (getContext().characters || []).find((c) => c && c.name === charName)
+                    || null;
+                const wname = String((ch && ch.data && ch.data.extensions && ch.data.extensions.world) || '').trim();
+                if (wname && __hasEmbeddedCharacterBook(charName, avatar)) {
+                    const wRead = await __csReadHostWorld(wname, { syncCache: false });
+                    if (wRead && wRead.status === 'missing') tryRaw = true;
+                }
+            } catch { }
+        }
+        if (tryRaw) {
+            const rawB64 = await __readRawCardPngB64(avatar);
+            if (rawB64) return rawB64;
+        }
         const format = 'png';
         const r = await fetch('/api/characters/export', {
             method: 'POST',

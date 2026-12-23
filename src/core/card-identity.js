@@ -1,8 +1,8 @@
 // 同名卡身份内核（零 DOM 依赖，支持纯 Node 单测与浏览器 ESM 双运行）
 // 职责：cards.json 读写与 CAS 乐观合并、cardBind / cardPending、按内容 SHA 自愈认领、chatOwners 归属、
 //       老单卡 character.png 物化迁移、以及单卡云端安全删除（无静默吞错、共享世界书保护）。
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.1';
-import { b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.15.1';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.2';
+import { b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.15.2';
 
 export function stemOf(avatar) {
     return String(avatar || '').replace(/\.png$/i, '');

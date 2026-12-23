@@ -1,10 +1,10 @@
 // st-chat-sync / src/transport/interface.js
 // Unified backend router, directory/tree caches, and Gitee compatibility facade (zero DOM dependency).
 
-import { recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.1';
-import { createGitBackend } from './git-backend.js?b=0.15.1';
-import { createGitHubBatchPublisher } from './github-batch.js?b=0.15.1';
-import { createCFBackend, CF_NET, __csCfApiMsg, __csCfWriteRetryable } from './cf-backend.js?b=0.15.1';
+import { recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.2';
+import { createGitBackend } from './git-backend.js?b=0.15.2';
+import { createGitHubBatchPublisher } from './github-batch.js?b=0.15.2';
+import { createCFBackend, CF_NET, __csCfApiMsg, __csCfWriteRetryable } from './cf-backend.js?b=0.15.2';
 
 export { CF_NET, __csCfApiMsg, __csCfWriteRetryable };
 
