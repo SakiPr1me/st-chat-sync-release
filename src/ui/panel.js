@@ -1,22 +1,22 @@
 // 设置面板 UI 渲染、差异徽章、云端占用、连接槽位管理、事件接线与一键脱敏诊断入口
 // 保持全部原有交互、DOM ID 与 #cs_pull_sel / #cs_pull_all 按钮覆盖授权语义。
 
-import { createSelfUpdater } from '../../self-update.js?b=0.15.0';
-import { recordDiag } from '../shared/errors.js?b=0.15.0';
-import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.0';
+import { createSelfUpdater } from '../../self-update.js?b=0.15.1';
+import { recordDiag } from '../shared/errors.js?b=0.15.1';
+import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.1';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION,
     CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH,
-} from '../shared/state.js?b=0.15.0';
-import { __csCfApiMsg } from '../transport/interface.js?b=0.15.0';
-import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.0';
-import { __csFloorCount } from '../core/chat-merge.js?b=0.15.0';
-import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.0';
-import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.0';
+} from '../shared/state.js?b=0.15.1';
+import { __csCfApiMsg } from '../transport/interface.js?b=0.15.1';
+import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.1';
+import { __csFloorCount } from '../core/chat-merge.js?b=0.15.1';
+import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.1';
+import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.1';
 import {
     CONN_PRESET_GROUPS, THEME_CLOUD_DIR, REGEX_CLOUD_DIR, API_CLOUD_DIR,
-} from '../adapters/config-items.js?b=0.15.0';
-import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.0';
+} from '../adapters/config-items.js?b=0.15.1';
+import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.1';
 
 export function createPanelUi(deps) {
     const {
@@ -1103,7 +1103,24 @@ export function createPanelUi(deps) {
                                         const wf = (entWCur && entWCur.world ? files.find((f) => f.path === 'sync/' + name + '/' + entWCur.world) : null)
                                             || files.find((f) => f.path === 'sync/' + name + '/world.json')
                                             || (cid ? files.find((f) => f.path === 'sync/' + name + '/cards/' + cid + '.world.json') : null);
-                                        if (wname && !wf) { det.wb = 'broken'; det.wbWhy = '文件缺'; }
+                                        if (wname && !wf) {
+                                            const book0 = ch && ch.data && ch.data.character_book;
+                                            const hasEmbeddedBook = Boolean(
+                                                book0 && typeof book0 === 'object' && (
+                                                    Array.isArray(book0.entries)
+                                                        ? book0.entries.length > 0
+                                                        : (book0.entries && typeof book0.entries === 'object' && Object.keys(book0.entries).length > 0)
+                                                )
+                                            );
+                                            let isEmbeddedOnly = false;
+                                            if (hasEmbeddedBook) {
+                                                try {
+                                                    const wMiss = await __csReadHostWorld(wname, { syncCache: true });
+                                                    if (wMiss && wMiss.status === 'missing') isEmbeddedOnly = true;
+                                                } catch { }
+                                            }
+                                            if (!isEmbeddedOnly) { det.wb = 'broken'; det.wbWhy = '文件缺'; }
+                                        }
                                         if (wf) {
                                             const wfPath = wf.path;
                                             const wRead = await __csReadHostWorld(wname, { syncCache: true });

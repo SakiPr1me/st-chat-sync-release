@@ -1,10 +1,10 @@
 // UI 弹窗、忙碌进度条、上传冲突抉择与「一键复制脱敏诊断报告」模块
 // 严禁包含聊天正文、角色私密内容、令牌/密钥/CF 访问码；所有输出均经 redactSecrets 双重脱敏。
 
-import { redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.0';
-import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.0';
-import { classifyChatDiff, parseJsonlMessages } from '../core/chat-merge.js?b=0.15.0';
-import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.0';
+import { redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.1';
+import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.1';
+import { classifyChatDiff, parseJsonlMessages } from '../core/chat-merge.js?b=0.15.1';
+import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.1';
 
 export const CONFLICT_OVERWRITE = 3001;
 export const CONFLICT_SAVE_ELSEWHERE = 3002;

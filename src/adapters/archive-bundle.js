@@ -4,9 +4,9 @@
 //   1. 读取旧指针 FULL_ARCHIVE_LATEST 时不再吞掉网络/5xx 异常（避免 cur.sha 退化为 undefined 浪费几十 MB 分块上传或破坏 CAS）；
 //   2. 清理旧归档目录传真实 f.sha（修复 GitHub/Gitee 清理失败），且清理异常写入脱敏诊断日志并返回明细，不破坏已提交的新指针。
 
-import { bytesToB64, gitBlobSha } from '../shared/codec.js?b=0.15.0';
-import { recordDiag } from '../shared/errors.js?b=0.15.0';
-import { csMapLimit } from '../core/sync-engine.js?b=0.15.0';
+import { bytesToB64, gitBlobSha } from '../shared/codec.js?b=0.15.1';
+import { recordDiag } from '../shared/errors.js?b=0.15.1';
+import { csMapLimit } from '../core/sync-engine.js?b=0.15.1';
 
 export const FULL_ARCHIVE_LATEST = 'sync-config/full-latest.json';
 

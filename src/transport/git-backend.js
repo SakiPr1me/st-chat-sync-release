@@ -1,9 +1,9 @@
 // st-chat-sync / src/transport/git-backend.js
 // First-class GitHub + Gitee backend (delegates GitLab v4 calls to isolated gitlab-backend.js; zero DOM dependency).
 
-import { SyncError, recordDiag, recordNetStat, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.0';
-import { b64Encode, b64Decode } from '../shared/codec.js?b=0.15.0';
-import { createGitLabAdapter } from './gitlab-backend.js?b=0.15.0';
+import { SyncError, recordDiag, recordNetStat, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.1';
+import { b64Encode, b64Decode } from '../shared/codec.js?b=0.15.1';
+import { createGitLabAdapter } from './gitlab-backend.js?b=0.15.1';
 
 export const GH_TREE_FRESH_TTL_MS = 15000;
 export const GH_TREE_LIST_TTL_MS = 300000;
@@ -293,6 +293,34 @@ export function createGitBackend({
                 return { usable: true, exists: true, entry };
             }
             return { usable: true, exists: false, entry: null };
+        },
+        ghTreeHasPrefixFresh(dirPrefix) {
+            if (!this.isGithub()) return { usable: false };
+            const cur = getGhTreeCache();
+            const now = Date.now();
+            const age = cur ? (now - Number(cur.ts)) : NaN;
+            if (
+                !cur
+                || !Array.isArray(cur.arr)
+                || cur.complete !== true
+                || cur.truncated !== false
+                || cur.epoch !== readGhTreeEpoch()
+                || cur.repoKey !== this.ghRepoKey()
+                || !Number.isFinite(age)
+                || age < 0
+                || age >= GH_TREE_FRESH_TTL_MS
+            ) {
+                return { usable: false };
+            }
+            const norm = String(dirPrefix || '').replace(/^\/+|\/+$/g, '');
+            if (!norm) return { usable: false };
+            const pfx = norm + '/';
+            const exists = (cur.pathMap instanceof Map && cur.pathMap.has(norm))
+                || cur.arr.some((e) => {
+                    const p = String((e && e.path) || '');
+                    return p === norm || p.startsWith(pfx);
+                });
+            return { usable: true, exists };
         },
         async warmGhTree(opts = {}) {
             if (!this.isGithub()) return null;

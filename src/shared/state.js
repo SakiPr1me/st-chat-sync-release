@@ -2,7 +2,7 @@
 // Plugin constants, default settings schema, CONFIG_KEEP_KEYS, and settings migration (zero DOM dependency).
 
 export const EXTENSION_NAME = 'st_chat_sync';
-export const PLUGIN_VERSION = '0.15.0';
+export const PLUGIN_VERSION = '0.15.1';
 
 export const DEFAULT_SETTINGS = {
     owner: '',

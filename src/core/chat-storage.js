@@ -1,9 +1,9 @@
 // st-chat-sync / src/core/chat-storage.js
 // Adaptive segmented cloud chat storage, manifest validation, syncMap identity mapping, and chat-list maintenance (zero DOM dependency).
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.0';
-import { sha1Text, gitBlobSha } from '../shared/codec.js?b=0.15.0';
-import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.0';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.1';
+import { sha1Text, gitBlobSha } from '../shared/codec.js?b=0.15.1';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.1';
 
 export const SEG_MIN_MSGS = 200;
 export const SEG_TARGET_BYTES = 1024 * 1024;

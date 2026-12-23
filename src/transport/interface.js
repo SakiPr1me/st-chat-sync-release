@@ -1,10 +1,10 @@
 // st-chat-sync / src/transport/interface.js
 // Unified backend router, directory/tree caches, and Gitee compatibility facade (zero DOM dependency).
 
-import { recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.0';
-import { createGitBackend } from './git-backend.js?b=0.15.0';
-import { createGitHubBatchPublisher } from './github-batch.js?b=0.15.0';
-import { createCFBackend, CF_NET, __csCfApiMsg, __csCfWriteRetryable } from './cf-backend.js?b=0.15.0';
+import { recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.1';
+import { createGitBackend } from './git-backend.js?b=0.15.1';
+import { createGitHubBatchPublisher } from './github-batch.js?b=0.15.1';
+import { createCFBackend, CF_NET, __csCfApiMsg, __csCfWriteRetryable } from './cf-backend.js?b=0.15.1';
 
 export { CF_NET, __csCfApiMsg, __csCfWriteRetryable };
 
@@ -123,6 +123,7 @@ export function createTransport({
         warmGhTree: (...a) => (!csIsCF() && GitBackend.warmGhTree ? GitBackend.warmGhTree(...a) : Promise.resolve(null)),
         invalidateGhTree: (...a) => (!csIsCF() && GitBackend.invalidateGhTree ? GitBackend.invalidateGhTree(...a) : undefined),
         ghTreeLookupFresh: (...a) => (!csIsCF() && GitBackend.ghTreeLookupFresh ? GitBackend.ghTreeLookupFresh(...a) : { usable: false }),
+        ghTreeHasPrefixFresh: (...a) => (!csIsCF() && GitBackend.ghTreeHasPrefixFresh ? GitBackend.ghTreeHasPrefixFresh(...a) : { usable: false }),
         isBatchCommitEnabled: () => (!csIsCF() && GitHubBatch.isEnabled()),
         captureBatchBase: (...a) => (!csIsCF() ? GitHubBatch.captureBatchBase(...a) : Promise.resolve({ disabled: true, emptyRepo: false })),
         getMetaAtBase: (...a) => GitHubBatch.getMetaAtBase(...a),
