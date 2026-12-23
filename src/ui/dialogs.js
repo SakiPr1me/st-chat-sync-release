@@ -1,10 +1,10 @@
 // UI 弹窗、忙碌进度条、上传冲突抉择与「一键复制脱敏诊断报告」模块
 // 严禁包含聊天正文、角色私密内容、令牌/密钥/CF 访问码；所有输出均经 redactSecrets 双重脱敏。
 
-import { redactSecrets, formatDiagReport, getDiagLog } from '../shared/errors.js?b=0.14.0';
-import { PLUGIN_VERSION } from '../shared/state.js?b=0.14.0';
-import { classifyChatDiff, parseJsonlMessages } from '../core/chat-merge.js?b=0.14.0';
-import { stemOf as __stemOf } from '../core/card-identity.js?b=0.14.0';
+import { redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.0';
+import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.0';
+import { classifyChatDiff, parseJsonlMessages } from '../core/chat-merge.js?b=0.15.0';
+import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.0';
 
 export const CONFLICT_OVERWRITE = 3001;
 export const CONFLICT_SAVE_ELSEWHERE = 3002;
@@ -57,9 +57,37 @@ export function createDialogsUi(deps) {
         info() {}, success() {}, warning() {}, error() {},
     };
 
-    // ── 顶部悬浮忙碌进度条（1 秒一跳计时 + 批量简洁进度行） ──
+    // ── 顶部悬浮忙碌进度条（两层批量进度架构：外层批量总进度不被内层覆盖/关闭 + 单项简洁进度行） ──
     let __csBusyEl = null;
+    let __csBatch = null;
+    let __csBatchSeq = 0;
     const CS_TICK_MS = 1000;
+
+    function __cleanBusyLabel(raw) {
+        const cleaned = String(raw || '同步').replace(/\.{3}$|…+$/, '').trim();
+        if (!cleaned) return '同步中';
+        if (cleaned.startsWith('正在') || cleaned.endsWith('中')) return cleaned;
+        return cleaned + '中';
+    }
+
+    function __ensureBusyBarEl(resetStart = false) {
+        if (!__csBusyEl && typeof document !== 'undefined' && document.body) {
+            __csBusyEl = document.createElement('div');
+            __csBusyEl.id = 'cs_busy_bar';
+            __csBusyEl.style.cssText = 'position:fixed;top:14px;right:14px;z-index:99999;max-width:340px;min-width:220px;'
+                + 'background:rgba(20,20,24,.88);color:#eee;padding:9px 14px;font-weight:600;font-size:13px;line-height:1.45;'
+                + 'text-align:left;border-radius:10px;border:1px solid rgba(255,255,255,.16);'
+                + 'box-shadow:0 4px 16px rgba(0,0,0,.5);pointer-events:none;';
+            document.body.appendChild(__csBusyEl);
+            resetStart = true;
+        }
+        try {
+            if (resetStart) window.__csBusyT0 = Date.now();
+            if (!window.__csBusyTick) {
+                window.__csBusyTick = setInterval(() => { try { __csBusyTickPaint(); } catch { } }, CS_TICK_MS);
+            }
+        } catch { }
+    }
 
     function __csProgPaint(verb, done, total, name) {
         try {
@@ -87,7 +115,54 @@ export function createDialogsUi(deps) {
         } catch { }
     }
 
+    function __renderBatchBar() {
+        if (!__csBatch || !__csBusyEl) return;
+        const b = __csBatch;
+        const secs = Math.max(0, Math.floor((Date.now() - (b.startedAt || Date.now())) / 1000));
+        const pct = b.total > 0 ? Math.min(100, Math.max(0, Math.round((b.current / b.total) * 100))) : 0;
+        const headTxt = `🔄 ${b.title} · ${b.current} / ${b.total}`;
+        const curTxt = `当前：${b.itemName || '准备中'}`;
+        const subTxt = b.subAction
+            ? `步骤：${b.subAction}${b.subTotal > 0 ? `（${b.subPage}/${b.subTotal}）` : ''}`
+            : '';
+        const statTxt = `已用时 ${secs} 秒 · 完成 ${b.done}${b.skipped ? ` · 跳过 ${b.skipped}` : ''}${b.fail ? ` · 异常 ${b.fail}` : ''}`;
+
+        try {
+            __csBusyEl.textContent = '';
+            const mkLine = (txt, css) => {
+                const d = document.createElement('div');
+                d.textContent = txt;
+                if (css) d.style.cssText = css;
+                return d;
+            };
+            __csBusyEl.appendChild(mkLine(headTxt, 'font-weight:700;margin-bottom:4px;'));
+            const track = document.createElement('div');
+            track.style.cssText = 'height:4px;background:rgba(255,255,255,.15);border-radius:2px;overflow:hidden;margin-bottom:5px;';
+            const fill = document.createElement('div');
+            fill.style.cssText = `height:100%;width:${pct}%;background:#60a5fa;transition:width .15s ease;`;
+            track.appendChild(fill);
+            __csBusyEl.appendChild(track);
+            __csBusyEl.appendChild(mkLine(curTxt, 'font-size:12px;font-weight:500;opacity:.92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'));
+            if (subTxt) {
+                __csBusyEl.appendChild(mkLine(subTxt, 'font-size:11.5px;font-weight:400;opacity:.78;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'));
+            }
+            __csBusyEl.appendChild(mkLine(statTxt, 'font-size:11px;font-weight:400;opacity:.68;margin-top:3px;'));
+        } catch { }
+
+        try {
+            const s2 = document.getElementById('cs_cfg2_status');
+            if (s2 && (String(s2.textContent || '').startsWith('🔄 ') || !s2.textContent)) {
+                s2.textContent = `${headTxt} · ${curTxt}`;
+                s2.style.color = '';
+            }
+        } catch { }
+    }
+
     function __csBusyTickPaint() {
+        if (__csBatch) {
+            __renderBatchBar();
+            return;
+        }
         const base = String(window.__csBusyText || '');
         if (!base) return;
         const secs = Math.max(0, (Date.now() - (window.__csBusyT0 || Date.now())) / 1000);
@@ -102,30 +177,93 @@ export function createDialogsUi(deps) {
         } catch { }
     }
 
-    function showBusy(page, total, msg, progName) {
-        if (!__csBusyEl) {
-            __csBusyEl = document.createElement('div');
-            __csBusyEl.id = 'cs_busy_bar';
-            __csBusyEl.style.cssText = 'position:fixed;top:14px;right:14px;z-index:99999;max-width:320px;'
-                + 'background:rgba(20,20,24,.82);color:#eee;padding:8px 14px;font-weight:600;font-size:13px;'
-                + 'text-align:left;border-radius:10px;border:1px solid rgba(255,255,255,.15);'
-                + 'box-shadow:0 4px 16px rgba(0,0,0,.5);pointer-events:none;';
-            document.body.appendChild(__csBusyEl);
-            try {
-                window.__csBusyT0 = Date.now();
-                if (window.__csBusyTick) { clearInterval(window.__csBusyTick); window.__csBusyTick = null; }
-                window.__csBusyTick = setInterval(() => { try { __csBusyTickPaint(); } catch { } }, CS_TICK_MS);
-            } catch { }
+    function beginBatchProgress(title, total) {
+        const id = ++__csBatchSeq;
+        __csBatch = {
+            id,
+            title: String(title || '批量同步').replace(/\.{3}$|…+$/, '').trim() || '批量同步',
+            total: Math.max(0, Number(total) || 0),
+            current: 0,
+            itemName: '',
+            subAction: '',
+            subPage: 0,
+            subTotal: 0,
+            done: 0,
+            fail: 0,
+            skipped: 0,
+            startedAt: Date.now(),
+        };
+        __ensureBusyBarEl(true);
+        __renderBatchBar();
+        return { id };
+    }
+
+    function updateBatchProgress(token, patch = {}) {
+        if (!__csBatch || !token || token.id !== __csBatch.id) return;
+        const p = patch && typeof patch === 'object' ? patch : {};
+        const itemChanged = (p.current !== undefined && p.current !== __csBatch.current)
+            || (p.itemName !== undefined && p.itemName !== __csBatch.itemName);
+        if (p.title !== undefined) __csBatch.title = String(p.title || '').replace(/\.{3}$|…+$/, '').trim() || __csBatch.title;
+        if (p.total !== undefined) __csBatch.total = Math.max(0, Number(p.total) || 0);
+        if (p.current !== undefined) __csBatch.current = Math.max(0, Number(p.current) || 0);
+        if (p.itemName !== undefined) __csBatch.itemName = String(p.itemName || '');
+        if (p.done !== undefined) __csBatch.done = Math.max(0, Number(p.done) || 0);
+        if (p.fail !== undefined) __csBatch.fail = Math.max(0, Number(p.fail) || 0);
+        if (p.skipped !== undefined) __csBatch.skipped = Math.max(0, Number(p.skipped) || 0);
+        if (p.subAction !== undefined) {
+            __csBatch.subAction = p.subAction ? __cleanBusyLabel(p.subAction) : '';
+            __csBatch.subPage = Number(p.subPage) || 0;
+            __csBatch.subTotal = Number(p.subTotal) || 0;
+        } else if (itemChanged) {
+            __csBatch.subAction = '';
+            __csBatch.subPage = 0;
+            __csBatch.subTotal = 0;
         }
-        const label = msg || '同步';
+        __ensureBusyBarEl(false);
+        __renderBatchBar();
+    }
+
+    function endBatchProgress(token) {
+        if (!__csBatch || !token || token.id !== __csBatch.id) return;
+        __csBatch = null;
+        if (__csBusyEl) { __csBusyEl.remove(); __csBusyEl = null; }
+        __csProgClear();
+        try {
+            if (window.__csBusyTick) { clearInterval(window.__csBusyTick); window.__csBusyTick = null; }
+            window.__csBusyText = '';
+        } catch { }
+        try {
+            const s2 = document.getElementById('cs_cfg2_status');
+            if (s2 && String(s2.textContent || '').startsWith('🔄 ')) { s2.textContent = ''; s2.style.color = ''; }
+        } catch { }
+    }
+
+    function showBusy(page, total, msg, progName) {
+        const phrase = __cleanBusyLabel(msg);
+        if (__csBatch) {
+            __csBatch.subAction = phrase;
+            __csBatch.subPage = Number(page) || 0;
+            __csBatch.subTotal = Number(total) || 0;
+            __ensureBusyBarEl(false);
+            __renderBatchBar();
+            return;
+        }
+        __ensureBusyBarEl(false);
         window.__csBusyText = (total && total > 0)
-            ? `🔄 ${label}中：${page}/${total}，请稍后…`
-            : `🔄 ${label}中，请稍后…`;
-        if (progName !== undefined) __csProgPaint(__csVerbOf(label), page, total, progName);
+            ? `🔄 ${phrase}（${page}/${total}），请稍候…`
+            : `🔄 ${phrase}，请稍候…`;
+        if (progName !== undefined) __csProgPaint(__csVerbOf(phrase), page, total, progName);
         __csBusyTickPaint();
     }
 
     function hideBusy() {
+        if (__csBatch) {
+            __csBatch.subAction = '';
+            __csBatch.subPage = 0;
+            __csBatch.subTotal = 0;
+            __renderBatchBar();
+            return;
+        }
         if (__csBusyEl) { __csBusyEl.remove(); __csBusyEl = null; }
         __csProgClear();
         try {
@@ -262,7 +400,7 @@ export function createDialogsUi(deps) {
             try {
                 const chatText = await getChatContent(plan.localName, charName, avatar);
                 if (!chatText) throw new Error('本机没读到这条聊天');
-                const cloud = await getCloudChat(plan.path);
+                const cloud = await getCloudChat(plan.path, { allowTreeMiss: true });
                 const local = parseJsonlMessages(chatText);
                 const decision = cloud ? await resolveUploadConflict(local, parseJsonlMessages(cloud.content), plan.localName, batch) : 'new';
                 preDecisions.set(plan.localName, { decision, revision: __csCloudChatRevision(cloud) });
@@ -306,9 +444,13 @@ export function createDialogsUi(deps) {
         const isAndroid = /Android/i.test(ua);
         const hostType = isTt ? (isAndroid ? 'TauriTavern (Android)' : 'TauriTavern') : 'SillyTavern';
         const ctxObj = (typeof getContext === 'function' ? getContext() : null) || {};
+        const charNames = Array.isArray(ctxObj.characters)
+            ? ctxObj.characters.map((c) => c && c.name).filter((n) => typeof n === 'string' && n.trim().length >= 2)
+            : [];
         const charCount = Array.isArray(ctxObj.characters) ? ctxObj.characters.length : 0;
         const bindKeys = settings && settings.cardBind && typeof settings.cardBind === 'object' ? Object.keys(settings.cardBind) : [];
         const pendingCardOps = settings && settings.pendingCardOps && typeof settings.pendingCardOps === 'object' ? Object.keys(settings.pendingCardOps) : [];
+        const pendingLegacyOps = settings && settings.pendingLegacyMaterializeOps && typeof settings.pendingLegacyMaterializeOps === 'object' ? Object.keys(settings.pendingLegacyMaterializeOps) : [];
         const pendingDeletes = settings && settings.pendingCloudDeletes && typeof settings.pendingCloudDeletes === 'object' ? Object.keys(settings.pendingCloudDeletes) : [];
         const pendingRestores = settings && settings.pendingCloudListRestores && typeof settings.pendingCloudListRestores === 'object' ? Object.keys(settings.pendingCloudListRestores) : [];
         const conflictHolds = settings && settings.lastCardWorldConflictHold && typeof settings.lastCardWorldConflictHold === 'object' ? Object.keys(settings.lastCardWorldConflictHold) : [];
@@ -322,7 +464,7 @@ export function createDialogsUi(deps) {
             autoSyncChats: Boolean(settings.autoSyncChats),
         } : {};
         const recentEntries = getDiagLog();
-        const recentLog = formatDiagReport(secrets);
+        const recentLog = formatDiagReport(secrets, charNames);
 
         const lines = [
             '=== 一键云同步 · 脱敏诊断报告 ===',
@@ -332,13 +474,14 @@ export function createDialogsUi(deps) {
             `后端类型: ${backendLabel} | 已配置=${Boolean(csConfigured && csConfigured())} | 服务端域=${endpointHost}`,
             `自动同步开关: ${JSON.stringify(autoMode)}`,
             `本地状态统计: 角色卡数=${charCount} | 已绑定卡数=${bindKeys.length} | 待配对角色数=${cardPendingChars.length}`,
-            `恢复队列统计: pendingCardOps=${pendingCardOps.length} | pendingCloudDeletes=${pendingDeletes.length} | pendingListRestores=${pendingRestores.length} | worldConflictHolds=${conflictHolds.length}`,
+            `恢复队列统计: pendingCardOps=${pendingCardOps.length} | pendingLegacyMaterializeOps=${pendingLegacyOps.length} | pendingCloudDeletes=${pendingDeletes.length} | pendingListRestores=${pendingRestores.length} | worldConflictHolds=${conflictHolds.length}`,
+            `网络请求统计: ${formatNetStatsSummary()}`,
             `最近导入摘要: ${diagExtra.lastImport ? JSON.stringify(diagExtra.lastImport) : '(无)'}`,
             `最近异常/诊断事件 (${recentEntries.length} 条):`,
             recentLog || '(暂无异常记录)',
             '=== 报告结束（已自动脱敏，不含令牌/密钥/聊天正文）===',
         ];
-        return redactSecrets(lines.join('\n'), secrets);
+        return redactPathsAndNames(redactSecrets(lines.join('\n'), secrets), charNames);
     }
 
     async function copyFullDiagReport() {
@@ -380,6 +523,9 @@ export function createDialogsUi(deps) {
     }
 
     return {
+        beginBatchProgress,
+        updateBatchProgress,
+        endBatchProgress,
         showBusy,
         hideBusy,
         __csPopup,

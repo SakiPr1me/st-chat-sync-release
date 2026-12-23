@@ -1,8 +1,8 @@
 // st-chat-sync / src/transport/cf-backend.js
 // Isolated Cloudflare Pages/D1 compatibility adapter (zero DOM dependency).
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { b64Encode, b64Decode, bytesToB64 } from '../shared/codec.js?b=0.14.0';
+import { SyncError, recordDiag, recordNetStat } from '../shared/errors.js?b=0.15.0';
+import { b64Encode, b64Decode, bytesToB64 } from '../shared/codec.js?b=0.15.0';
 
 export const CF_NET = { stallMs: 20000, capMs: 120000, maxTry: 3, waitMinMs: 1000, waitMaxMs: 3000 };
 
@@ -172,11 +172,19 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
                     .finally(() => clearTimeout(timer));
             };
             const maxTry = (isRead && !opts.noRetry) ? Math.max(1, Number(CF_NET.maxTry) || 3) : 1;
+            const upBytes = typeof opts.body === 'string' ? opts.body.length : ((opts.body && Number(opts.body.byteLength)) || 0);
             let r = null, lastErr = null, tries = 0;
             for (let attempt = 0; attempt < maxTry; attempt++) {
                 tries++;
-                try { r = isRead ? await this.readGuarded(url, method) : await doFetchWrite(); }
+                const t0 = Date.now();
+                try {
+                    r = isRead ? await this.readGuarded(url, method) : await doFetchWrite();
+                    let downBytes = 0;
+                    try { downBytes = Number(r && r.headers && r.headers.get && r.headers.get('content-length')) || 0; } catch { }
+                    recordNetStat({ method, status: r && r.status, upBytes, downBytes, ms: Date.now() - t0 });
+                }
                 catch (e) {
+                    recordNetStat({ method, status: 0, upBytes, downBytes: 0, ms: Date.now() - t0, networkError: true });
                     lastErr = e; r = null;
                     if (attempt < maxTry - 1) await new Promise((rs) => setTimeout(rs, cfNetRetryWaitMs()));
                     continue;
@@ -316,7 +324,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
             } catch (e) {
                 if ((bodyObj && (bodyObj.sha || bodyObj.createOnly)) || opts.noIdempotentRetry) throw e;
                 if (!__csCfWriteRetryable(e)) throw e;
-                recordDiag('warn', 'cf-retry', '写 ' + path + ' 遇到瞬时错误，自动重试一次：' + String((e && e.message) || e).slice(0, 140), { path }, secrets());
+                recordDiag('warn', 'cf-retry', '写请求遇到瞬时错误，自动重试一次', { path, error: String((e && e.message) || e).slice(0, 140) }, secrets());
                 try { console.warn('[chat-sync] 写 ' + path + ' 遇到瞬时错误，自动重试一次：' + String((e && e.message) || e).slice(0, 140)); } catch { }
                 await new Promise((rs) => setTimeout(rs, 1200));
                 try { return await one(); }

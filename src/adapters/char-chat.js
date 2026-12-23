@@ -1,24 +1,35 @@
 // 角色卡 + 绑定世界书 + 聊天同步编排适配器（含大卡分块、版本化不可变发布/恢复、整包与选中导入、TT 原生导入、单聊/全角色编排）
 // 完整保留关口①（15 轮）与关口②（21 轮）独立审计验收通过的全部并发、恢复与防污染保护机制。
 
-import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.14.0';
+import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.0';
 import {
     gitBlobSha, jsonStableString, stripCardRuntime as __csStripCardRuntime,
-} from '../shared/codec.js?b=0.14.0';
-import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.14.0';
-import { manifestPathOf } from '../core/chat-storage.js?b=0.14.0';
+} from '../shared/codec.js?b=0.15.0';
+import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.0';
+import { manifestPathOf } from '../core/chat-storage.js?b=0.15.0';
 import {
     parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, classifyChatDiff, __csAdoptCloudGreeting,
     decideImportMerge, mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from '../core/chat-merge.js?b=0.14.0';
+} from '../core/chat-merge.js?b=0.15.0';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, entryPath as __entryPath,
     cardFileOf as __cardFileOf, entryOf as __entryOf, cardShaOfB64 as __cardShaOfB64,
-} from '../core/card-identity.js?b=0.14.0';
-import { csMapLimit } from '../core/sync-engine.js?b=0.14.0';
+} from '../core/card-identity.js?b=0.15.0';
+import { csMapLimit } from '../core/sync-engine.js?b=0.15.0';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.0';
 
-export const CARD_CHUNK_CHARS = 640 * 1024; // base64 字符数/块(API body 限额内)
+export const CARD_CHUNK_CHARS = 640 * 1024; // base64 字符数/块(API body 限额内，非 GitHub 单文件上限)
+export const GITHUB_CARD_SINGLE_MAX_BYTES = 16 * 1024 * 1024; // GitHub 单文件原始二进制上限（16 MiB）
+
+export function decodedBase64ByteLength(cleanB64) {
+    const s = String(cleanB64 || '').replace(/\s/g, '');
+    if (!s.length) return 0;
+    let pad = 0;
+    if (s.endsWith('==')) pad = 2;
+    else if (s.endsWith('=')) pad = 1;
+    return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
+}
 
 export function createCharChatAdapter(deps) {
     const {
@@ -51,6 +62,9 @@ export function createCharChatAdapter(deps) {
         csReleaseBusy: __csReleaseBusy,
         showBusy,
         hideBusy,
+        beginBatchProgress: __beginBatchProgressDep,
+        updateBatchProgress: __updateBatchProgressDep,
+        endBatchProgress: __endBatchProgressDep,
         csConfirm,
         invalidateSettingsJsonCache: __invalidateSettingsJsonCache,
         resolveUploadConflict,
@@ -129,6 +143,9 @@ export function createCharChatAdapter(deps) {
     const toastr = toastrObj || (typeof globalThis !== 'undefined' && globalThis.toastr) || {
         info() {}, success() {}, warning() {}, error() {},
     };
+    const beginBatchProgress = typeof __beginBatchProgressDep === 'function' ? __beginBatchProgressDep : (() => null);
+    const updateBatchProgress = typeof __updateBatchProgressDep === 'function' ? __updateBatchProgressDep : (() => {});
+    const endBatchProgress = typeof __endBatchProgressDep === 'function' ? __endBatchProgressDep : (() => {});
 
     // ── 角色卡大文件分块存储 ──
     // 小卡(≤~700KB 原始)→单文件 character.png(与旧格式兼容); 大卡→ base64 切片存 <名>.parts/part-N + manifest
@@ -137,11 +154,24 @@ export function createCharChatAdapter(deps) {
 
     function __isCardConflictErr(e) {
         if (!e) return false;
+        if (e.code === 'CARD_LEGACY_V1_MIGRATION_BLOCKED' || e.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') return false;
         if (e.category === 'conflict' || e.status === 409) return true;
         return /conflict|already exists|409/i.test(String(e.message || e));
     }
 
-    // 严格解析角色卡分块清单：区分 404（由调用方判 null）、空/损坏清单、合法 v1 与字段完整的 v2！
+    // 严格校验是否遇到未来未知版本的角色卡清单（v > 2）：所有上传、镜像修复、旧代回收、空态清理共用的保守拒写防线！
+    function __assertNotUnsupportedManifestText(rawContent) {
+        if (typeof rawContent !== 'string' || !rawContent.trim()) return;
+        let man;
+        try { man = JSON.parse(rawContent); } catch { return; }
+        if (man && typeof man === 'object' && !Array.isArray(man) && typeof man.v === 'number' && Number.isFinite(man.v) && man.v > 2) {
+            throw new SyncError(`云端角色卡使用了更新版本（v${man.v}）的存储格式，当前插件版本无法识别，已停止覆盖写入；请先升级插件后再同步`, {
+                category: 'validation', code: 'CARD_MANIFEST_UNSUPPORTED_VERSION',
+            });
+        }
+    }
+
+    // 严格解析角色卡分块清单：区分 404（由调用方判 null）、未来未知版本（v > 2）、空/损坏清单、合法 v1 与字段完整的 v2！
     function __parseCardManifestStrict(rawContent) {
         if (typeof rawContent !== 'string' || !rawContent.trim()) {
             throw new SyncError('角色卡分块清单为空或损坏', { category: 'integrity', code: 'CARD_MANIFEST_EMPTY' });
@@ -153,6 +183,11 @@ export function createCharChatAdapter(deps) {
         if (!man || typeof man !== 'object' || Array.isArray(man)) {
             throw new SyncError('角色卡分块清单格式无效', { category: 'integrity', code: 'CARD_MANIFEST_INVALID' });
         }
+        if (typeof man.v === 'number' && Number.isFinite(man.v) && man.v > 2) {
+            throw new SyncError(`云端角色卡使用了更新版本（v${man.v}）的存储格式，当前插件版本无法识别，已停止覆盖写入；请先升级插件后再同步`, {
+                category: 'validation', code: 'CARD_MANIFEST_UNSUPPORTED_VERSION',
+            });
+        }
         if (!Number.isInteger(man.chunks) || man.chunks <= 0) {
             throw new SyncError('角色卡分块清单缺少有效分块数', { category: 'integrity', code: 'CARD_MANIFEST_INVALID' });
         }
@@ -162,29 +197,161 @@ export function createCharChatAdapter(deps) {
         const isV2Shape = man.v !== undefined || man.partPrefix !== undefined || man.sha !== undefined;
         if (isV2Shape) {
             if (man.v !== 2) {
-                throw new SyncError(`不支持的角色卡分块清单版本：${man.v}`, { category: 'integrity', code: 'CARD_MANIFEST_UNSUPPORTED_VERSION' });
+                throw new SyncError(`不支持的角色卡分块清单版本：${man.v}`, { category: 'integrity', code: 'CARD_MANIFEST_INVALID' });
             }
             if (typeof man.partPrefix !== 'string' || !/^[a-z0-9_-]+$/i.test(man.partPrefix)) {
                 throw new SyncError('角色卡 v2 清单缺少合法的版本前缀', { category: 'integrity', code: 'CARD_MANIFEST_INVALID_PREFIX' });
             }
             if (typeof man.sha !== 'string' || !/^[a-f0-9]{40}$/i.test(man.sha)) {
-                throw new SyncError('角色卡 v2 清单缺少合法的 SHA-1 摘要校验字段', { category: 'integrity', code: 'CARD_MANIFEST_MISSING_HASH' });
+                throw new SyncError('角色卡 v2 清单缺少合法的校验摘要', { category: 'integrity', code: 'CARD_MANIFEST_MISSING_HASH' });
             }
-            return { v: 2, chunks: man.chunks, chars: man.chars, partPrefix: man.partPrefix, sha: man.sha };
+            return { v: 2, chunks: man.chunks, chars: man.chars, partPrefix: man.partPrefix, sha: man.sha.toLowerCase() };
         }
         return { v: 1, chunks: man.chunks, chars: man.chars, partPrefix: '', sha: '' };
     }
 
-    async function __cleanupCardVersionParts(partsDir, manifestText) {
+    // 统一旧版 v1 固定分块迁移保护（单卡 __cardPutSmart、多卡首次物化 __legacyMaterialize、已有索引主卡写前共同调用）：
+    // - 按源/目标路径实时解析 .manifest.json，若为合法旧版 v1（v === 1 && !partPrefix）且命中禁止自动迁移范围（storeAsSingle 或 GitHub），
+    //   在任何物化副本、建索引、发新代或删块之前零写入拒绝！
+    // - 不使用 status: 409，避免被 __isCardConflictErr 误判为「被新主卡取代」而静默清除待办！
+    function __assertNotBlockedLegacyV1Manifest(rawContent, manifestPath, opts = {}) {
+        if (typeof rawContent !== 'string' || !rawContent.trim()) return null;
+        __assertNotUnsupportedManifestText(rawContent);
+        let parsed = null;
+        try {
+            parsed = __parseCardManifestStrict(rawContent);
+        } catch (e) {
+            if (e && e.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') throw e;
+            return null;
+        }
+        const isGithubBackend = Boolean(typeof Gitee.isGithub === 'function' && Gitee.isGithub());
+        const blockForSingle = Boolean(opts && opts.storeAsSingle);
+        if (parsed && parsed.v === 1 && !parsed.partPrefix && (blockForSingle || isGithubBackend)) {
+            recordDiag('warn', 'card.legacyV1Guard', '检测到云端旧版 v1 固定分块角色卡，已保守中止自动迁移以防并发误删或双端分叉', {
+                storeAsSingle: blockForSingle,
+                isGithub: isGithubBackend,
+            });
+            throw new SyncError(
+                '云端该角色卡为旧版（0.13.68 及更早）固定分块格式，为防止与旧客户端并发写入时误删共享分块或造成双端版本不一致，当前版本暂不支持自动迁移发布（保留完整读取与导入）；请待所有设备升级后再迁移，或等待后续原子批量提交版本',
+                {
+                    category: 'validation',
+                    code: 'CARD_LEGACY_V1_MIGRATION_BLOCKED',
+                    path: manifestPath,
+                },
+            );
+        }
+        return parsed;
+    }
+
+    async function __assertPathNotBlockedLegacyV1(filePath, opts = {}) {
+        const singlePath = __cardFileOf(filePath);
+        const manifestPath = `${singlePath}.manifest.json`;
+        const curMan = await Gitee.getText(manifestPath);
+        if (curMan && curMan.content) {
+            return __assertNotBlockedLegacyV1Manifest(curMan.content, manifestPath, opts);
+        }
+        return null;
+    }
+
+    // 统一严格判定云端清单是否明确未引用 targetPrefix：
+    // - 清单缺失 => safeToClean: true
+    // - 未来未知版本 (v > 2) => 抛 CARD_MANIFEST_UNSUPPORTED_VERSION（严禁删块或撤销！）
+    // - 清单损坏/不可解析/无正文 => safeToClean: false（无法证明未引用，保守保全！）
+    // - 严格解析后 partPrefix === targetPrefix => safeToClean: false（仍在使用，严禁误删！）
+    // - 严格解析为合法 v1 或合法 v2 且 partPrefix !== targetPrefix => safeToClean: true
+    function __checkManifestPrefixCleanable(manifestObj, targetPrefix) {
+        if (manifestObj === null || manifestObj === undefined) {
+            return { safeToClean: true, referenced: false, reason: 'absent' };
+        }
+        if (typeof manifestObj.content !== 'string') {
+            return { safeToClean: false, referenced: true, reason: 'missing_content' };
+        }
+        __assertNotUnsupportedManifestText(manifestObj.content);
+        let parsed = null;
+        try {
+            parsed = __parseCardManifestStrict(manifestObj.content);
+        } catch (e) {
+            if (e && e.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') throw e;
+            return { safeToClean: false, referenced: true, reason: 'corrupt_manifest' };
+        }
+        if (parsed.partPrefix === targetPrefix) {
+            return { safeToClean: false, referenced: true, reason: 'same_prefix' };
+        }
+        return { safeToClean: true, referenced: false, reason: 'different_prefix' };
+    }
+
+    // 严格按精确代次边界匹配分块文件名（彻底杜绝 startsWith(prefix) 在嵌套前缀如 P 与 P+'peer-' 间跨代误删）：
+    // - 已知 expectedChunks > 0：仅接受精确集合 `{prefix}part-0000` .. `{prefix}part-(N-1)`；
+    // - 兼容旧待办（未记录 partChunks）：仅接受剥离精确 prefix 后完整匹配规范编号 `^part-(?:\d{4}|[1-9]\d{4,})$` 的文件名。
+    function __buildExactCardPartMatcher(prefix, expectedChunks = 0) {
+        const pfx = String(prefix || '');
+        const n = Number.isInteger(expectedChunks) && expectedChunks > 0 ? expectedChunks : 0;
+        if (n > 0) {
+            const exactNames = new Set();
+            for (let i = 0; i < n; i++) exactNames.add(`${pfx}part-${String(i).padStart(4, '0')}`);
+            return (name) => exactNames.has(String(name || ''));
+        }
+        return (name) => {
+            const s = String(name || '');
+            if (!s.startsWith(pfx)) return false;
+            return /^part-(?:\d{4}|[1-9]\d{4,})$/.test(s.slice(pfx.length));
+        };
+    }
+
+    async function __cleanupCardVersionParts(partsDir, manifestText, opts = {}) {
         try {
             const oldMan = __parseCardManifestStrict(manifestText);
-            const targetNames = new Set();
-            for (let i = 0; i < oldMan.chunks; i++) targetNames.add(`${oldMan.partPrefix}part-${String(i).padStart(4, '0')}`);
-            const listed = (await Gitee.listEntries(partsDir)).filter((e) => e && e.type === 'file' && targetNames.has(e.name));
-            for (const x of listed) {
-                try { await Gitee.deleteFile(x.path, x.sha, 'remove superseded card chunk', { requireConditional: true }); } catch { }
+            const manifestPath = (opts && opts.manifestPath)
+                || String(partsDir || '').replace(/\.parts$/i, '.manifest.json');
+            // 1) 清理前必须实时核对当前云端清单是否仍引用同前缀（含旧版 v1 空前缀 ''！）；
+            //    若当前清单重新出现同前缀、损坏、未来版本或回读失败，立即停止清理，0 误删！
+            const curMan = await Gitee.getText(manifestPath);
+            const refCheck = __checkManifestPrefixCleanable(curMan, oldMan.partPrefix);
+            if (!refCheck.safeToClean) {
+                return { ok: false, skipped: true, reason: refCheck.reason };
             }
-        } catch { }
+            const pinnedParts = (opts && opts.pinnedParts instanceof Map) ? opts.pinnedParts : null;
+            const isGithubBackend = Boolean(typeof Gitee.isGithub === 'function' && Gitee.isGithub());
+            // 对可复用的旧版 v1 固定分块名（partPrefix === ''）：
+            // - GitHub 无跨文件原子提交时一律禁止回收，彻底关闭与旧客户端并发共享分块误删窗口；
+            // - 其余后端也必须凭迁移前锁定的原版本快照 SHA 条件删除，无快照则保守保留！
+            if (!oldMan.partPrefix && (isGithubBackend || !pinnedParts)) {
+                return { ok: false, skipped: true, reason: isGithubBackend ? 'legacy_v1_cleanup_blocked_github' : 'unpinned_legacy_v1' };
+            }
+            const isOwnPartName = __buildExactCardPartMatcher(oldMan.partPrefix, oldMan.chunks);
+            const listed = (await Gitee.listEntries(partsDir, { fresh: true })).filter((e) => e && e.type === 'file' && isOwnPartName(e.name));
+            if (listed.length) {
+                // 列举完成后、首删前再次核实实时清单，关闭查清单与列目录之间重新引用同前缀的竞争窗口！
+                const postListMan = await Gitee.getText(manifestPath);
+                const postListCheck = __checkManifestPrefixCleanable(postListMan, oldMan.partPrefix);
+                if (!postListCheck.safeToClean) {
+                    return { ok: false, skipped: true, reason: postListCheck.reason };
+                }
+            }
+            let deleted = 0;
+            let deleteFailed = 0;
+            let skippedMismatch = 0;
+            for (const x of listed) {
+                let delSha = x.sha;
+                if (pinnedParts) {
+                    const expectedSha = pinnedParts.get(x.name);
+                    if (!expectedSha || String(x.sha || '') !== String(expectedSha)) {
+                        skippedMismatch++;
+                        continue; // 该文件名已被另一端覆盖为新版本（SHA 已变）⇒ 绝不误删！
+                    }
+                    delSha = expectedSha;
+                }
+                try {
+                    await Gitee.deleteFile(x.path, delSha, 'remove superseded card chunk', { requireConditional: true });
+                    deleted++;
+                } catch {
+                    deleteFailed++;
+                }
+            }
+            return { ok: skippedMismatch === 0 && deleteFailed === 0, deleted, deleteFailed, skippedMismatch };
+        } catch {
+            return { ok: false, skipped: true, reason: 'cleanup_error' };
+        }
     }
 
     async function __readCardAuthoritySha(filePath) {
@@ -197,6 +364,29 @@ export function createCharChatAdapter(deps) {
         }
         const single = await csCfShaOnly(filePath, () => Gitee.getBase64(filePath));
         return (single && single.sha) || '';
+    }
+
+    // 核验云端角色卡存储对象（单文件或分块）的实际内容摘要是否与 expectedSha 一致：
+    // - 优先使用清单 sha 或单文件真实 Git blob sha（0 额外下载）；
+    // - 若单文件响应已自带 b64（≤1 MiB 或合成模拟后端），在 sha 不匹配时再按内容计算校验摘要，避免将合成 mock SHA 误判为分叉，同时绝不放过任何真实内容差异！
+    async function __readCardContentMatchesSha(filePath, expectedSha) {
+        const want = String(expectedSha || '').trim().toLowerCase();
+        if (!want) return false;
+        const man = await Gitee.getText(`${filePath}.manifest.json`);
+        if (man !== null && man !== undefined) {
+            const parsed = __parseCardManifestStrict(man.content);
+            if (parsed.sha) return String(parsed.sha).toLowerCase() === want;
+            const got = await __cardGetSmart(filePath);
+            if (!got || !got.b64) return false;
+            return String(await __cardShaOfB64(got.b64)).toLowerCase() === want;
+        }
+        const single = await csCfShaOnly(filePath, () => Gitee.getBase64(filePath));
+        if (!single || !single.sha) return false;
+        if (String(single.sha).toLowerCase() === want) return true;
+        if (single.b64) {
+            return String(await __cardShaOfB64(single.b64)).toLowerCase() === want;
+        }
+        return false;
     }
 
     function __csCardBackendSig() {
@@ -232,6 +422,31 @@ export function createCharChatAdapter(deps) {
         if (Boolean(actual.hadOrigin) !== Boolean(expected.hadOrigin)) return false;
         if (Boolean(actual.isPrimary) !== Boolean(expected.isPrimary)) return false;
         if (Boolean(actual.forceVersioned) !== Boolean(expected.forceVersioned)) return false;
+        if (String(actual.singlePath || '') !== String(expected.singlePath || '')) return false;
+        if (String(actual.manifestPath || '') !== String(expected.manifestPath || '')) return false;
+        if (String(actual.manifestSha || '') !== String(expected.manifestSha || '')) return false;
+        if (String(actual.manifestCommitId || '') !== String(expected.manifestCommitId || '')) return false;
+        if (String(actual.manifestContent || '') !== String(expected.manifestContent || '')) return false;
+        if (String(actual.partPrefix || '') !== String(expected.partPrefix || '')) return false;
+        if ((Number(actual.partChunks) || 0) !== (Number(expected.partChunks) || 0)) return false;
+        if (Boolean(actual.manifestDeleteAttempted) !== Boolean(expected.manifestDeleteAttempted)) return false;
+        if (Boolean(actual.manifestDeleted) !== Boolean(expected.manifestDeleted)) return false;
+        const actPartShas = (actual.partShas && typeof actual.partShas === 'object' && !Array.isArray(actual.partShas)) ? actual.partShas : null;
+        const expPartShas = (expected.partShas && typeof expected.partShas === 'object' && !Array.isArray(expected.partShas)) ? expected.partShas : null;
+        const actPartKeys = actPartShas ? Object.keys(actPartShas) : [];
+        const expPartKeys = expPartShas ? Object.keys(expPartShas) : [];
+        if (actPartKeys.length !== expPartKeys.length) return false;
+        for (const pk of expPartKeys) {
+            if (!actPartShas || !Object.prototype.hasOwnProperty.call(actPartShas, pk)) return false;
+            if (String(actPartShas[pk] || '') !== String(expPartShas[pk] || '')) return false;
+        }
+        if (Boolean(actual.hadPrevSingle) !== Boolean(expected.hadPrevSingle)) return false;
+        if (String(actual.prevSingleSha || '') !== String(expected.prevSingleSha || '')) return false;
+        if (Boolean(actual.preCommitOrphanOnly) !== Boolean(expected.preCommitOrphanOnly)) return false;
+        if (Boolean(actual.isLegacyMaterialize) !== Boolean(expected.isLegacyMaterialize)) return false;
+        if (String(actual.origSingleSha || '') !== String(expected.origSingleSha || '')) return false;
+        if (String(actual.origManifestSha || '') !== String(expected.origManifestSha || '')) return false;
+        if (String(actual.expectedMode || '') !== String(expected.expectedMode || '')) return false;
         const actPin = actual.pinnedMirrorCleanup || null;
         const expPin = expected.pinnedMirrorCleanup || null;
         if (Boolean(actPin) !== Boolean(expPin)) return false;
@@ -415,29 +630,62 @@ export function createCharChatAdapter(deps) {
         }
     }
 
+    function __csPendingBagNameFor(rec) {
+        return (rec && rec.isLegacyMaterialize === true) ? 'pendingLegacyMaterializeOps' : 'pendingCardOps';
+    }
+
+    function __csAllPendingCardEntries() {
+        const out = [];
+        const seen = new Set();
+        for (const bagName of ['pendingLegacyMaterializeOps', 'pendingCardOps']) {
+            const bag = settings && settings[bagName];
+            if (!bag || typeof bag !== 'object') continue;
+            for (const [k, v] of Object.entries(bag)) {
+                if (seen.has(k) || !v || typeof v !== 'object') continue;
+                seen.add(k);
+                out.push([k, v, bagName]);
+            }
+        }
+        return out;
+    }
+
     async function __csSetCardPendingOp(taskKey, rec, opts = {}) {
         const strict = opts.strict !== false;
-        const prevBag = settings.pendingCardOps;
+        const bagName = __csPendingBagNameFor(rec);
+        const prevBag = settings[bagName];
         const hadPrev = Boolean(prevBag && typeof prevBag === 'object' && Object.prototype.hasOwnProperty.call(prevBag, taskKey));
         const prevVal = hadPrev ? prevBag[taskKey] : undefined;
-        if (!settings.pendingCardOps || typeof settings.pendingCardOps !== 'object') settings.pendingCardOps = {};
+        if (!settings[bagName] || typeof settings[bagName] !== 'object') settings[bagName] = {};
         const stamped = { ...rec, saveNonce: __csNextCardPendingNonce(), updatedAt: Date.now() };
-        settings.pendingCardOps[taskKey] = stamped;
+        settings[bagName][taskKey] = stamped;
         try {
             await __csPersistCardSettingsVerified(
                 opts.label || '保存角色卡发布恢复记录',
-                (diskSync) => __csPendingCardOpMatches(diskSync?.pendingCardOps?.[taskKey], stamped),
+                (diskSync) => __csPendingCardOpMatches(diskSync?.[bagName]?.[taskKey], stamped),
                 'SETTINGS_SAVE_UNVERIFIED',
             );
+            // 若该任务是旧版遗留在 pendingCardOps 中的首次建档记录，迁移到隔离命名空间后移除旧槽重复项
+            if (bagName === 'pendingLegacyMaterializeOps'
+                && settings.pendingCardOps && typeof settings.pendingCardOps === 'object'
+                && Object.prototype.hasOwnProperty.call(settings.pendingCardOps, taskKey)) {
+                delete settings.pendingCardOps[taskKey];
+                if (!Object.keys(settings.pendingCardOps).length) delete settings.pendingCardOps;
+                try {
+                    if (typeof saveSettings === 'function') await saveSettings();
+                    else saveSettingsDebounced();
+                } catch {
+                    try { saveSettingsDebounced(); } catch { }
+                }
+            }
             return stamped;
         } catch (err) {
             if (strict) {
                 if (hadPrev) {
-                    if (!settings.pendingCardOps || typeof settings.pendingCardOps !== 'object') settings.pendingCardOps = {};
-                    settings.pendingCardOps[taskKey] = prevVal;
-                } else if (settings.pendingCardOps && typeof settings.pendingCardOps === 'object') {
-                    delete settings.pendingCardOps[taskKey];
-                    if (!Object.keys(settings.pendingCardOps).length) delete settings.pendingCardOps;
+                    if (!settings[bagName] || typeof settings[bagName] !== 'object') settings[bagName] = {};
+                    settings[bagName][taskKey] = prevVal;
+                } else if (settings[bagName] && typeof settings[bagName] === 'object') {
+                    delete settings[bagName][taskKey];
+                    if (!Object.keys(settings[bagName]).length) delete settings[bagName];
                 }
                 throw err;
             }
@@ -447,11 +695,16 @@ export function createCharChatAdapter(deps) {
     }
 
     async function __csClearCardPendingOp(taskKey, expectedVer = '') {
-        const bag = settings && settings.pendingCardOps;
-        if (!bag || typeof bag !== 'object' || !Object.prototype.hasOwnProperty.call(bag, taskKey)) return false;
-        if (expectedVer && String((bag[taskKey] && bag[taskKey].ver) || '') !== String(expectedVer)) return false;
-        delete bag[taskKey];
-        if (!Object.keys(bag).length) delete settings.pendingCardOps;
+        let removed = false;
+        for (const bagName of ['pendingLegacyMaterializeOps', 'pendingCardOps']) {
+            const bag = settings && settings[bagName];
+            if (!bag || typeof bag !== 'object' || !Object.prototype.hasOwnProperty.call(bag, taskKey)) continue;
+            if (expectedVer && String((bag[taskKey] && bag[taskKey].ver) || '') !== String(expectedVer)) continue;
+            delete bag[taskKey];
+            if (!Object.keys(bag).length) delete settings[bagName];
+            removed = true;
+        }
+        if (!removed) return false;
         try {
             if (typeof saveSettings === 'function') await saveSettings();
             else saveSettingsDebounced();
@@ -463,6 +716,7 @@ export function createCharChatAdapter(deps) {
 
     async function __cleanupSupersededCardFile(oldFilePath, oldSnap) {
         if (!oldFilePath || !oldSnap) return;
+        const wantExpectedSha = String((oldSnap && oldSnap.expectedSha) || '').trim().toLowerCase();
         if (oldSnap.manifestSha) {
             const manPath = `${oldFilePath}.manifest.json`;
             let manText = '';
@@ -473,6 +727,13 @@ export function createCharChatAdapter(deps) {
                 manText = curMan.content || '';
                 manCommitId = curMan.lastCommitId || '';
             } catch { return; }
+            try { __assertNotUnsupportedManifestText(manText); } catch { return; }
+            if (wantExpectedSha) {
+                try {
+                    const parsedOld = __parseCardManifestStrict(manText);
+                    if (!parsedOld || parsedOld.v !== 2 || String(parsedOld.sha || '').toLowerCase() !== wantExpectedSha) return;
+                } catch { return; }
+            }
             try {
                 await Gitee.deleteFile(manPath, oldSnap.manifestSha, 'remove superseded card version manifest', {
                     requireConditional: true,
@@ -480,7 +741,7 @@ export function createCharChatAdapter(deps) {
                 });
             } catch { return; }
             if (manText) {
-                await __cleanupCardVersionParts(`${oldFilePath}.parts`, manText);
+                await __cleanupCardVersionParts(`${oldFilePath}.parts`, manText, { manifestPath: manPath });
             }
         }
         if (oldSnap.singleSha) {
@@ -488,6 +749,14 @@ export function createCharChatAdapter(deps) {
             try {
                 const curSingle = await csCfShaOnly(oldFilePath, () => Gitee.getBase64(oldFilePath));
                 if (!curSingle || (curSingle.sha && curSingle.sha !== oldSnap.singleSha)) return;
+                if (wantExpectedSha) {
+                    let matchesExpected = Boolean(curSingle.sha && String(curSingle.sha).toLowerCase() === wantExpectedSha);
+                    if (!matchesExpected && curSingle.b64) {
+                        try { matchesExpected = String(await __cardShaOfB64(curSingle.b64)).toLowerCase() === wantExpectedSha; }
+                        catch { matchesExpected = false; }
+                    }
+                    if (!matchesExpected) return;
+                }
                 singleCommitId = curSingle.lastCommitId || '';
             } catch { return; }
             try {
@@ -499,19 +768,367 @@ export function createCharChatAdapter(deps) {
         }
     }
 
-    async function __cleanupUnreferencedStagedVersion(stagedPath) {
+    function __csValidPartPinSha(val) {
+        return typeof val === 'string' && /^[0-9a-f]{40}$/i.test(val);
+    }
+
+    // 统一校验分块归属版本证据完整性（在删除清单或任何首块前调用，严格区分「缺失/无效证据」与「确认为他端替换」）：
+    // - 已知分块数 expectedChunks > 0：必须覆盖全部 prefix + part-0000..part-(N-1) 且每条均为有效非空 40 位 SHA；
+    // - 块数未知（历史无 partChunks 记录）：必须逐个覆盖在场全部 presentNames（且至少包含有效条目），每条均为有效非空 40 位 SHA；
+    // - 任一缺失、空值或无效版本记录一律返回 { ok: false, reason: 'missing_part_shas' }，上层必须 0 删除、保留待办、报告失败！
+    function __csValidatePartShasEvidence(prefix, expectedChunks, pinnedShas, presentNames = null) {
+        if (!prefix || !pinnedShas || typeof pinnedShas !== 'object' || Array.isArray(pinnedShas)) {
+            return { ok: false, reason: 'missing_part_shas', missing: ['*'] };
+        }
+        const missing = [];
+        if (Number.isInteger(expectedChunks) && expectedChunks > 0) {
+            for (let i = 0; i < expectedChunks; i++) {
+                const name = `${prefix}part-${String(i).padStart(4, '0')}`;
+                if (!Object.prototype.hasOwnProperty.call(pinnedShas, name) || !__csValidPartPinSha(pinnedShas[name])) {
+                    missing.push(name);
+                }
+            }
+        }
+        if (Array.isArray(presentNames)) {
+            for (const name of presentNames) {
+                if (!Object.prototype.hasOwnProperty.call(pinnedShas, name) || !__csValidPartPinSha(pinnedShas[name])) {
+                    if (!missing.includes(name)) missing.push(name);
+                }
+            }
+        }
+        if ((!Number.isInteger(expectedChunks) || expectedChunks <= 0) && (!Array.isArray(presentNames) || !presentNames.length)) {
+            const vals = Object.values(pinnedShas);
+            if (!vals.length || !vals.every((v) => __csValidPartPinSha(v))) {
+                return { ok: false, reason: 'missing_part_shas', missing: ['*'] };
+            }
+        }
+        if (missing.length) {
+            return { ok: false, reason: 'missing_part_shas', missing };
+        }
+        return { ok: true, reason: '', missing: [] };
+    }
+
+    // 仅清理经实时内容归属验证确属本次写入且未被索引引用的暂存副本（单文件与分块共用）：
+    // - 支持传入 expectedSha、expectedMode、partPrefix、partChunks、partShas、expectedManifestSha、manifestDeleteAttempted、manifestDeleted 及 onBeforeManifestDelete / onAfterManifestDelete；
+    // - 分块列举与复查统一使用 __buildExactCardPartMatcher(prefix, chunks) 严格按精确文件名匹配，并在列举后首删前二次复核实时清单 + 核验原写入 partShas，绝不误删他端重建或不同内容分块！
+    // - 若原清单已尝试删除且缺乏服务端同提交代次证明（如 503 丢回执后可能已被同字节重建），或原清单已确认删除/版本变化而当前清单仍引用本前缀：
+    //   严禁冒险删除清单或分块，返回 { ok: false, outcome: 'recreated_manifest_conflict' } 并保留待办供核对！
+    async function __cleanupVerifiedUnreferencedStagedCopy(stagedPath, opts = {}) {
+        if (!stagedPath) return { ok: true, outcome: 'absent' };
+        const wantSha = String((opts && opts.expectedSha) || '').trim().toLowerCase();
+        const wantMode = String((opts && opts.expectedMode) || '').trim().toLowerCase();
+        const knownPrefix = String((opts && opts.partPrefix) || '').trim();
+        const knownChunks = Number.isInteger(opts && opts.partChunks) && opts.partChunks > 0 ? opts.partChunks : 0;
+        const knownPartShas = (opts && opts.partShas && typeof opts.partShas === 'object' && Object.keys(opts.partShas).length)
+            ? opts.partShas
+            : null;
+        const wantManSha = String((opts && opts.expectedManifestSha) || '').trim();
+        const wantManCommitId = String((opts && opts.expectedManifestCommitId) || '').trim();
+        const wasManDeleteAttempted = Boolean(opts && opts.manifestDeleteAttempted);
+        const wasManDeleted = Boolean(opts && opts.manifestDeleted);
+        const manPath = `${stagedPath}.manifest.json`;
+        const partsDir = `${stagedPath}.parts`;
+        if (!wantSha && !knownPrefix) {
+            // 严禁在整卡校验摘要与分块前缀同时缺失时降级为按路径直接删除！
+            // 必须实时核查清单、单文件与 .parts 原始目录列表（严禁过滤掉子目录或缺少 type 字段的条目）：
+            // 任一读取异常、返回非数组或存在任意条目即 0 删除、留待办、报失败；仅确认全空时按空态结案。
+            let liveManNoMeta = null;
+            let liveSingleNoMeta = null;
+            let livePartsNoMeta = null;
+            try {
+                liveManNoMeta = await Gitee.getText(manPath);
+                liveSingleNoMeta = await csCfShaOnly(stagedPath, () => Gitee.getBase64(stagedPath));
+                livePartsNoMeta = await Gitee.listEntries(partsDir, { fresh: true });
+            } catch {
+                return { ok: false, outcome: 'read_error', reason: 'read_error' };
+            }
+            if (!Array.isArray(livePartsNoMeta)) {
+                return { ok: false, outcome: 'read_error', reason: 'read_error' };
+            }
+            const remainingNoMeta = (liveManNoMeta ? 1 : 0) + (liveSingleNoMeta ? 1 : 0) + livePartsNoMeta.length;
+            if (remainingNoMeta > 0) {
+                return {
+                    ok: false,
+                    outcome: 'missing_ownership_evidence',
+                    reason: 'missing_ownership_evidence',
+                    remaining: remainingNoMeta,
+                };
+            }
+            return { ok: true, outcome: 'absent' };
+        }
+        const cleanUnreferencedPrefixParts = async (prefixToClean, chunksToClean = 0, pinnedShas = knownPartShas) => {
+            if (!prefixToClean) return { ok: true, deleted: 0, remaining: 0, skippedForeign: 0 };
+            try {
+                const liveMan = await Gitee.getText(manPath);
+                const refCheck = __checkManifestPrefixCleanable(liveMan, prefixToClean);
+                if (!refCheck.safeToClean) {
+                    return { ok: false, deleted: 0, remaining: -1, reason: refCheck.reason };
+                }
+                const isOwnPartName = __buildExactCardPartMatcher(prefixToClean, chunksToClean);
+                const listed = (await Gitee.listEntries(partsDir, { fresh: true }))
+                    .filter((e) => e && e.type === 'file' && isOwnPartName(e.name));
+                if (!listed.length) {
+                    return { ok: true, deleted: 0, remaining: 0, skippedForeign: 0 };
+                }
+                // 列举完成后、首删前再次核实实时清单：关闭查清单与列目录期间他端重建引用同前缀的竞争窗口！
+                const postListMan = await Gitee.getText(manPath);
+                const postListCheck = __checkManifestPrefixCleanable(postListMan, prefixToClean);
+                if (!postListCheck.safeToClean) {
+                    return { ok: false, deleted: 0, remaining: listed.length, reason: postListCheck.reason };
+                }
+                const evCheck = __csValidatePartShasEvidence(prefixToClean, chunksToClean, pinnedShas, listed.map((e) => e.name));
+                if (!evCheck.ok) {
+                    // 缺失或残缺原写入分块版本校验记录（含缺项/空值/无效值）：严禁部分删除或用目录现值补授权，保守 0 删除并留待办提示核对！
+                    return { ok: false, deleted: 0, failed: 0, remaining: listed.length, skippedForeign: 0, reason: 'missing_part_shas' };
+                }
+                let deleted = 0;
+                let failed = 0;
+                let skippedForeign = 0;
+                for (const pe of listed) {
+                    const expectedPartSha = String(pinnedShas[pe.name]);
+                    if (String(pe.sha || '').toLowerCase() !== expectedPartSha.toLowerCase()) {
+                        skippedForeign++;
+                        continue; // 原记录有效且现值确实不同 ⇒ 确认为他端替换分块，绝不误删！
+                    }
+                    try {
+                        await Gitee.deleteFile(pe.path, String(pe.sha || expectedPartSha), 'cleanup verified unreferenced staged card chunk', { requireConditional: true });
+                        deleted++;
+                    } catch {
+                        failed++;
+                    }
+                }
+                const after = (await Gitee.listEntries(partsDir, { fresh: true }))
+                    .filter((e) => {
+                        if (!e || e.type !== 'file' || !isOwnPartName(e.name)) return false;
+                        const pin = Object.prototype.hasOwnProperty.call(pinnedShas, e.name) ? pinnedShas[e.name] : '';
+                        if (!__csValidPartPinSha(pin)) return true; // 二次列举若存在无有效版本记录的未知块，严禁结案！
+                        return String(e.sha || '').toLowerCase() === String(pin).toLowerCase();
+                    });
+                return {
+                    ok: failed === 0 && after.length === 0,
+                    deleted,
+                    failed,
+                    remaining: after.length,
+                    skippedForeign,
+                    foreignPreserved: skippedForeign > 0,
+                };
+            } catch {
+                return { ok: false, deleted: 0, remaining: -1, reason: 'parts_cleanup_error' };
+            }
+        };
+        let curMan = null;
+        let curSingle = null;
+        try {
+            curMan = await Gitee.getText(manPath);
+            curSingle = await csCfShaOnly(stagedPath, () => Gitee.getBase64(stagedPath));
+        } catch {
+            return { ok: false, outcome: 'read_error' };
+        }
+        if (!curMan && !curSingle) {
+            if (knownPrefix) {
+                const remRes = await cleanUnreferencedPrefixParts(knownPrefix, knownChunks, knownPartShas);
+                if (!remRes.ok) {
+                    return { ok: false, outcome: 'parts_delete_failed', reason: remRes.reason || 'parts_delete_failed', partPrefix: knownPrefix, partChunks: knownChunks, remaining: remRes.remaining };
+                }
+                if (remRes.foreignPreserved && remRes.deleted === 0) {
+                    return { ok: true, outcome: 'foreign_preserved', partPrefix: knownPrefix, partChunks: knownChunks };
+                }
+                return { ok: true, outcome: remRes.deleted > 0 ? 'deleted' : 'absent', partPrefix: knownPrefix, partChunks: knownChunks };
+            }
+            if (wantMode !== 'single') {
+                // 旧待办缺少分块前缀与原写入版本校验证据：先实时列举 .parts 原始目录复核（保留子目录与异常条目）；
+                // 只要目录读取失败、返回非数组或存在任意条目，严禁用目录现值补授权删除，也严禁误报清理成功清掉待办！
+                let orphanParts = null;
+                try {
+                    orphanParts = await Gitee.listEntries(partsDir, { fresh: true });
+                } catch {
+                    return { ok: false, outcome: 'parts_read_error', reason: 'parts_read_error' };
+                }
+                if (!Array.isArray(orphanParts)) {
+                    return { ok: false, outcome: 'parts_read_error', reason: 'parts_read_error' };
+                }
+                if (orphanParts.length > 0) {
+                    return {
+                        ok: false,
+                        outcome: 'parts_delete_failed',
+                        reason: 'missing_part_prefix_or_shas',
+                        remaining: orphanParts.length,
+                    };
+                }
+            }
+            return { ok: true, outcome: 'absent' };
+        }
+        // 双态或形态与本次写入不符 ⇒ 不盲删任何他端文件；若携带本次唯一分块前缀且当前清单未引用该前缀，仅按精确文件名与原写入版本清理本次残块！
+        if (curMan && curSingle) {
+            if (knownPrefix) {
+                const remRes = await cleanUnreferencedPrefixParts(knownPrefix, knownChunks, knownPartShas);
+                if (!remRes.ok) return { ok: false, outcome: 'parts_delete_failed', reason: remRes.reason || 'parts_delete_failed', partPrefix: knownPrefix, partChunks: knownChunks, remaining: remRes.remaining };
+            }
+            return { ok: true, outcome: 'foreign_preserved' };
+        }
+        if (curMan) {
+            if (wantMode === 'single') return { ok: true, outcome: 'foreign_preserved' };
+            let parsedMan = null;
+            try {
+                __assertNotUnsupportedManifestText(curMan.content || '');
+                parsedMan = __parseCardManifestStrict(curMan.content || '');
+            } catch {
+                return { ok: false, outcome: 'unverifiable_manifest' };
+            }
+            if (!parsedMan || parsedMan.v !== 2 || !parsedMan.partPrefix
+                || (wantSha && String(parsedMan.sha || '').toLowerCase() !== wantSha)
+                || (knownPrefix && parsedMan.partPrefix !== knownPrefix)) {
+                if (knownPrefix && (!parsedMan || parsedMan.partPrefix !== knownPrefix)) {
+                    const remRes = await cleanUnreferencedPrefixParts(knownPrefix, knownChunks, knownPartShas);
+                    if (!remRes.ok) return { ok: false, outcome: 'parts_delete_failed', reason: remRes.reason || 'parts_delete_failed', partPrefix: knownPrefix, partChunks: knownChunks, remaining: remRes.remaining };
+                }
+                return { ok: true, outcome: 'foreign_preserved' };
+            }
+            const activePrefix = parsedMan.partPrefix;
+            const activeChunks = parsedMan.chunks;
+            const hasTrustworthySameCommit = Boolean(
+                wantManCommitId && curMan.lastCommitId && curMan.lastCommitId === wantManCommitId
+            );
+            const manifestVersionChanged = Boolean(
+                wasManDeleted
+                || (wantManSha && curMan.sha && curMan.sha !== wantManSha)
+                || (wantManCommitId && curMan.lastCommitId && curMan.lastCommitId !== wantManCommitId)
+                || (wasManDeleteAttempted && !hasTrustworthySameCommit)
+            );
+            if (manifestVersionChanged) {
+                // 原清单已被删除、版本变化，或此前删清单请求结果不明且缺乏可信同提交代次证明（无法区分未删除与删后同字节重建）⇒
+                // 0 删除保留清单、分块与待办并明确报告冲突供核对！
+                return {
+                    ok: false,
+                    outcome: wasManDeleteAttempted && !wasManDeleted && (!wantManSha || curMan.sha === wantManSha)
+                        ? 'ambiguous_manifest_delete_state'
+                        : 'recreated_manifest_conflict',
+                    partPrefix: activePrefix,
+                    partChunks: activeChunks,
+                    manifestSha: curMan.sha || '',
+                };
+            }
+            const preDelEvidence = __csValidatePartShasEvidence(activePrefix, activeChunks, knownPartShas);
+            if (!preDelEvidence.ok) {
+                // 删除清单前必须先证实全套分块归属版本证据完整：缺证据一律 0 删除（不删清单也不删分块）、留待办、报失败！
+                return {
+                    ok: false,
+                    outcome: 'parts_delete_failed',
+                    reason: 'missing_part_shas',
+                    partPrefix: activePrefix,
+                    partChunks: activeChunks,
+                    manifestSha: curMan.sha || '',
+                };
+            }
+            if (opts && typeof opts.onBeforeManifestDelete === 'function') {
+                try {
+                    await opts.onBeforeManifestDelete(parsedMan, curMan);
+                } catch {
+                    return { ok: false, outcome: 'persist_prefix_failed', partPrefix: activePrefix, partChunks: activeChunks };
+                }
+            }
+            try {
+                await Gitee.deleteFile(manPath, curMan.sha, 'cleanup verified unreferenced staged card manifest', {
+                    requireConditional: true,
+                    ...(curMan.lastCommitId ? { expectedCommitId: curMan.lastCommitId } : {}),
+                });
+            } catch (delErr) {
+                if (__isCardConflictErr(delErr)) {
+                    try {
+                        const afterMan = await Gitee.getText(manPath);
+                        if (!afterMan) {
+                            if (opts && typeof opts.onAfterManifestDelete === 'function') {
+                                await opts.onAfterManifestDelete(parsedMan, curMan).catch(() => {});
+                            }
+                            const afterRem = await cleanUnreferencedPrefixParts(activePrefix, activeChunks, knownPartShas);
+                            return afterRem.ok
+                                ? { ok: true, outcome: afterRem.foreignPreserved && afterRem.deleted === 0 ? 'foreign_preserved' : 'deleted', partPrefix: activePrefix, partChunks: activeChunks }
+                                : { ok: false, outcome: 'parts_delete_failed', reason: afterRem.reason || 'parts_delete_failed', partPrefix: activePrefix, partChunks: activeChunks, remaining: afterRem.remaining };
+                        }
+                        const pAfter = __parseCardManifestStrict(afterMan.content || '');
+                        if (!pAfter || (wantSha && String(pAfter.sha || '').toLowerCase() !== wantSha) || pAfter.partPrefix !== activePrefix) {
+                            if (pAfter && pAfter.partPrefix !== activePrefix) {
+                                const afterRem = await cleanUnreferencedPrefixParts(activePrefix, activeChunks, knownPartShas);
+                                if (!afterRem.ok) return { ok: false, outcome: 'parts_delete_failed', reason: afterRem.reason || 'parts_delete_failed', partPrefix: activePrefix, partChunks: activeChunks, remaining: afterRem.remaining };
+                            }
+                            return { ok: true, outcome: 'foreign_preserved' };
+                        }
+                        if (afterMan.sha && curMan.sha && afterMan.sha !== curMan.sha) {
+                            return { ok: false, outcome: 'recreated_manifest_conflict', partPrefix: activePrefix, partChunks: activeChunks };
+                        }
+                    } catch { /* fall through to retry */ }
+                }
+                return { ok: false, outcome: 'delete_failed', partPrefix: activePrefix, partChunks: activeChunks };
+            }
+            if (opts && typeof opts.onAfterManifestDelete === 'function') {
+                await opts.onAfterManifestDelete(parsedMan, curMan).catch(() => {});
+            }
+            const partRes = await cleanUnreferencedPrefixParts(activePrefix, activeChunks, knownPartShas);
+            if (!partRes.ok) {
+                return { ok: false, outcome: 'parts_delete_failed', reason: partRes.reason || 'parts_delete_failed', partPrefix: activePrefix, partChunks: activeChunks, remaining: partRes.remaining };
+            }
+            return { ok: true, outcome: partRes.foreignPreserved && partRes.deleted === 0 ? 'foreign_preserved' : 'deleted', partPrefix: activePrefix, partChunks: activeChunks };
+        }
+        // 仅单文件存在
+        if (wantMode === 'chunked') {
+            if (knownPrefix) {
+                const remRes = await cleanUnreferencedPrefixParts(knownPrefix, knownChunks, knownPartShas);
+                if (!remRes.ok) return { ok: false, outcome: 'parts_delete_failed', reason: remRes.reason || 'parts_delete_failed', partPrefix: knownPrefix, partChunks: knownChunks, remaining: remRes.remaining };
+            }
+            return { ok: true, outcome: 'foreign_preserved' };
+        }
+        let matchesOwn = Boolean(wantSha && curSingle.sha && String(curSingle.sha).toLowerCase() === wantSha);
+        if (!matchesOwn && wantSha && curSingle.b64) {
+            try {
+                matchesOwn = String(await __cardShaOfB64(curSingle.b64)).toLowerCase() === wantSha;
+            } catch {
+                matchesOwn = false;
+            }
+        }
+        if (!matchesOwn) {
+            return { ok: true, outcome: 'foreign_preserved' };
+        }
+        try {
+            await Gitee.deleteFile(stagedPath, curSingle.sha, 'cleanup verified unreferenced staged card single', {
+                requireConditional: true,
+                ...(curSingle.lastCommitId ? { expectedCommitId: curSingle.lastCommitId } : {}),
+            });
+            return { ok: true, outcome: 'deleted' };
+        } catch (delErr) {
+            if (__isCardConflictErr(delErr)) {
+                try {
+                    const afterSingle = await csCfShaOnly(stagedPath, () => Gitee.getBase64(stagedPath));
+                    if (!afterSingle || !afterSingle.sha) return { ok: true, outcome: 'absent' };
+                    if (String(afterSingle.sha).toLowerCase() !== wantSha) {
+                        return { ok: true, outcome: 'foreign_preserved' };
+                    }
+                } catch { /* fall through to retry */ }
+            }
+            return { ok: false, outcome: 'delete_failed' };
+        }
+    }
+
+    async function __cleanupUnreferencedStagedVersion(stagedPath, opts = {}) {
+        if (opts && (opts.expectedSha || opts.partPrefix)) {
+            const res = await __cleanupVerifiedUnreferencedStagedCopy(stagedPath, opts);
+            return Boolean(res && res.ok);
+        }
         if (!stagedPath) return true;
         let allConfirmed = true;
         const manPath = `${stagedPath}.manifest.json`;
         try {
             const curMan = await Gitee.getText(manPath);
             if (curMan && curMan.sha) {
+                try { __assertNotUnsupportedManifestText(curMan.content || ''); } catch { return false; }
                 try {
                     await Gitee.deleteFile(manPath, curMan.sha, 'cleanup unreferenced staged card manifest', {
                         requireConditional: true,
                         ...(curMan.lastCommitId ? { expectedCommitId: curMan.lastCommitId } : {}),
                     });
-                    if (curMan.content) await __cleanupCardVersionParts(`${stagedPath}.parts`, curMan.content);
+                    if (curMan.content) {
+                        const partCleanRes = await __cleanupCardVersionParts(`${stagedPath}.parts`, curMan.content);
+                        if (!partCleanRes || !partCleanRes.ok) allConfirmed = false;
+                    }
                 } catch {
                     allConfirmed = false;
                 }
@@ -550,7 +1167,7 @@ export function createCharChatAdapter(deps) {
             }
             if (cards.some((c) => c && c.world === worldRel)) return true;
             if (worldRel === 'world.json' && !cards.length && !idx) {
-                const ents = await Gitee.listEntries(base);
+                const ents = await Gitee.listEntries(base, { fresh: true });
                 if (ents.some((e) => e && e.type === 'file' && (e.name === 'character.png' || e.name === 'character.png.manifest.json'))) return true;
             }
             const curW = await Gitee.getText(fullPath);
@@ -741,7 +1358,7 @@ export function createCharChatAdapter(deps) {
             }
             if (!postCards.length) {
                 if (!postIdx) return { confirmed: true, outcome: 'no_index' };
-                const ents = await Gitee.listEntries(base);
+                const ents = await Gitee.listEntries(base, { fresh: true });
                 const mMan = ents.find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
                 const mSingle = ents.find((e) => e && e.type === 'file' && e.name === 'character.png');
                 if (!mMan && !mSingle) return { confirmed: true, outcome: 'empty_clean', idx: postIdx };
@@ -752,6 +1369,9 @@ export function createCharChatAdapter(deps) {
                     const manPath = `${base}/character.png.manifest.json`;
                     const manObj = await Gitee.getText(manPath);
                     if (manObj && manObj.sha) {
+                        try { __assertNotUnsupportedManifestText(manObj.content || ''); } catch {
+                            return { confirmed: false, outcome: 'unsupported_manifest_version' };
+                        }
                         pinned.manifest = { path: manPath, sha: manObj.sha, lastCommitId: manObj.lastCommitId || '' };
                         let parsed = null;
                         try { parsed = JSON.parse(String(manObj.content || '')); } catch { parsed = null; }
@@ -832,7 +1452,7 @@ export function createCharChatAdapter(deps) {
             if (liveMirSha === authSha) {
                 return { confirmed: true, outcome: 'winner_mirror_intact', idx: postIdx };
             }
-            const mirEnts = await Gitee.listEntries(base);
+            const mirEnts = await Gitee.listEntries(base, { fresh: true });
             const mSingle = mirEnts.find((e) => e && e.type === 'file' && e.name === 'character.png');
             const mMan = mirEnts.find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
             const curSnap = {
@@ -873,18 +1493,16 @@ export function createCharChatAdapter(deps) {
     // - 若本代未生效或已被第三方新版取代：严禁改动 cards.json / 第三方正文 / 镜像，仅清理未被任何条目引用的本任务暂存对象；
     // - 任一步遇网络故障均保留待办供下次恢复重试。
     async function resumePendingCardOps(charNameFilter = '') {
-        const bag = settings && settings.pendingCardOps;
         const summary = { processed: 0, recovered: 0, superseded: 0, cleaned: 0, failed: 0, items: [] };
-        if (!bag || typeof bag !== 'object') return summary;
+        const allEntries = __csAllPendingCardEntries();
+        if (!allEntries.length) return summary;
         const curSig = __csCardBackendSig();
-        const keys = Object.keys(bag).filter((k) => {
-            const rec = bag[k];
-            if (!rec || typeof rec !== 'object') return false;
-            if (charNameFilter && rec.charName !== charNameFilter) return false;
-            return true;
-        });
+        const keys = allEntries
+            .filter(([, rec]) => !charNameFilter || rec.charName === charNameFilter)
+            .map(([k]) => k);
         for (const key of keys) {
-            const task = settings.pendingCardOps && settings.pendingCardOps[key];
+            const task = (settings && settings.pendingLegacyMaterializeOps && settings.pendingLegacyMaterializeOps[key])
+                || (settings && settings.pendingCardOps && settings.pendingCardOps[key]);
             if (!task || typeof task !== 'object') continue;
             if (task.backendSig && curSig && task.backendSig !== curSig) {
                 await __csClearCardPendingOp(key, task.ver);
@@ -913,6 +1531,299 @@ export function createCharChatAdapter(deps) {
                         summary.failed++;
                         summary.items.push({ key, outcome: 'world_cleanup_retry' });
                     }
+                    continue;
+                }
+
+                // A2) 分块提交最后窗口并发冲突待恢复（仅当清单仍归本次发布且归属未变时条件撤销；遇未知版本/读错/回执不明立即止步保现场；分块清理失败必须保留待办供重试）
+                if (task.stage === 'single_conflict_reconcile') {
+                    const recSinglePath = String(task.singlePath || `${base}/character.png`);
+                    const recManifestPath = String(task.manifestPath || `${recSinglePath}.manifest.json`);
+                    const recPartsDir = String(task.partsDir || `${recSinglePath}.parts`);
+                    const recPrefix = String(task.partPrefix || '');
+                    const recChunks = Number.isInteger(task.partChunks) && task.partChunks > 0 ? task.partChunks : 0;
+                    const recPartShas = (task.partShas && typeof task.partShas === 'object' && Object.keys(task.partShas).length) ? task.partShas : null;
+                    const isOwnRecPartName = __buildExactCardPartMatcher(recPrefix, recChunks);
+                    const cleanOwnPrefixIfUnreferenced = async () => {
+                        if (!recPrefix) return { ok: true, deleted: 0, failed: 0, remaining: 0, stillReferenced: false };
+                        const curM = await Gitee.getText(recManifestPath);
+                        const refCheck = __checkManifestPrefixCleanable(curM, recPrefix);
+                        if (!refCheck.safeToClean) {
+                            return { ok: false, deleted: 0, failed: 0, remaining: -1, stillReferenced: true };
+                        }
+                        const pList = (await Gitee.listEntries(recPartsDir, { fresh: true }))
+                            .filter((e) => e && e.type === 'file' && isOwnRecPartName(e.name));
+                        if (!pList.length) return { ok: true, deleted: 0, failed: 0, remaining: 0, stillReferenced: false };
+                        const postM = await Gitee.getText(recManifestPath);
+                        const postCheck = __checkManifestPrefixCleanable(postM, recPrefix);
+                        if (!postCheck.safeToClean) {
+                            return { ok: false, deleted: 0, failed: 0, remaining: pList.length, stillReferenced: true };
+                        }
+                        const evCheck = __csValidatePartShasEvidence(recPrefix, recChunks, recPartShas, pList.map((e) => e.name));
+                        if (!evCheck.ok) {
+                            // 缺失或残缺原写入分块版本校验记录：禁止部分删除或用当前目录补授权，保守 0 删除并保留待办提示核对！
+                            return { ok: false, deleted: 0, failed: 0, remaining: pList.length, stillReferenced: false, missingPins: true };
+                        }
+                        let deleted = 0;
+                        let failed = 0;
+                        for (const pe of pList) {
+                            const wantPartSha = String(recPartShas[pe.name]);
+                            if (String(pe.sha || '').toLowerCase() !== wantPartSha.toLowerCase()) continue;
+                            try {
+                                await Gitee.deleteFile(pe.path, String(pe.sha || wantPartSha), 'cleanup revoked conflict card chunk', { requireConditional: true });
+                                deleted++;
+                            } catch {
+                                failed++;
+                            }
+                        }
+                        let remaining = failed;
+                        try {
+                            const afterList = (await Gitee.listEntries(recPartsDir, { fresh: true }))
+                                .filter((e) => {
+                                    if (!e || e.type !== 'file' || !isOwnRecPartName(e.name)) return false;
+                                    const pin = Object.prototype.hasOwnProperty.call(recPartShas, e.name) ? recPartShas[e.name] : '';
+                                    if (!__csValidPartPinSha(pin)) return true;
+                                    return String(e.sha || '').toLowerCase() === String(pin).toLowerCase();
+                                });
+                            remaining = afterList.length;
+                        } catch {
+                            return { ok: false, deleted, failed: Math.max(failed, 1), remaining: -1, stillReferenced: false };
+                        }
+                        return { ok: failed === 0 && remaining === 0, deleted, failed, remaining, stillReferenced: false };
+                    };
+                    const finishReconcileCleanup = async (doneBucket, doneOutcome, cardRestored = true) => {
+                        const cRes = await cleanOwnPrefixIfUnreferenced();
+                        if (cRes.ok) {
+                            await __csClearCardPendingOp(key, task.ver);
+                            summary[doneBucket]++;
+                            summary.items.push({ key, outcome: doneOutcome, deletedParts: cRes.deleted });
+                        } else {
+                            summary.failed++;
+                            summary.items.push({
+                                key,
+                                outcome: cRes.stillReferenced
+                                    ? 'reconcile_parts_still_referenced'
+                                    : (cRes.missingPins ? 'reconcile_parts_missing_pins' : 'reconcile_parts_cleanup_pending'),
+                                cardRestored,
+                                deletedParts: cRes.deleted,
+                                failedParts: cRes.failed,
+                                remainingParts: cRes.remaining,
+                            });
+                            recordDiag('warn', 'card-recovery', '冲突清单已处理，但部分废弃分块清理未完成（已保留待办供重试）', {
+                                deleted: cRes.deleted,
+                                failed: cRes.failed,
+                                remaining: cRes.remaining,
+                            });
+                        }
+                    };
+                    // 提交前暂存/冲突中止产生的未引用孤块待办：严禁触碰任何清单或单文件，仅在严格证实未引用时清理本前缀孤块！
+                    if (task.preCommitOrphanOnly) {
+                        await finishReconcileCleanup('cleaned', 'reconcile_orphan_parts_cleaned', true);
+                        continue;
+                    }
+                    // 若角色已升级为多卡索引模式，归属已变 ⇒ 禁止删除清单，仅在清单未引用旧前缀时清理残留孤块
+                    if (idx) {
+                        await finishReconcileCleanup('superseded', 'reconcile_superseded_multi', false);
+                        continue;
+                    }
+                    const curMan = await Gitee.getText(recManifestPath);
+                    if (curMan && curMan.content) __assertNotUnsupportedManifestText(curMan.content);
+                    if (!curMan) {
+                        await finishReconcileCleanup('cleaned', 'reconcile_already_gone', true);
+                        continue;
+                    }
+                    // 识别本次发布：若写回执丢失导致 manifestSha 未知（空串），按完整清单正文（含唯一 partPrefix）与实时版本核实，绝不把未知 SHA 误判为已被取代！
+                    const matchesContent = Boolean(task.manifestContent && curMan.content === task.manifestContent);
+                    const matchesKnownSha = Boolean(!task.manifestSha || curMan.sha === task.manifestSha);
+                    const matchesKnownCommit = Boolean(!task.manifestCommitId || !curMan.lastCommitId || curMan.lastCommitId === task.manifestCommitId);
+                    if (!matchesContent || !matchesKnownSha || !matchesKnownCommit) {
+                        await finishReconcileCleanup('superseded', 'reconcile_superseded', false);
+                        continue;
+                    }
+                    const curSingle = await csCfShaOnly(recSinglePath, () => Gitee.getBase64(recSinglePath));
+                    const hasConflictingSingle = Boolean(
+                        curSingle && curSingle.sha && (!task.hadPrevSingle || curSingle.sha !== task.prevSingleSha)
+                    );
+                    if (!hasConflictingSingle) {
+                        // 复核证实无并发单文件冲突（此前仅是读错或独自写入丢回执）⇒ 本次分块清单完好有效，保留 A 端全部内容
+                        await __csClearCardPendingOp(key, task.ver);
+                        summary.recovered++;
+                        summary.items.push({ key, outcome: 'reconcile_confirmed_intact' });
+                        continue;
+                    }
+                    // 再次确认未升级为多卡
+                    const idxRecheck = await __cardsLoad(charName, true, { strict: true });
+                    if (idxRecheck) {
+                        summary.superseded++;
+                        summary.items.push({ key, outcome: 'reconcile_superseded_multi' });
+                        continue;
+                    }
+                    if (recPrefix) {
+                        let parsedCurChunks = recChunks;
+                        if (!parsedCurChunks) {
+                            try {
+                                const pm = __parseCardManifestStrict(curMan.content || '');
+                                if (pm && Number.isInteger(pm.chunks) && pm.chunks > 0) parsedCurChunks = pm.chunks;
+                            } catch { }
+                        }
+                        const preManEv = __csValidatePartShasEvidence(recPrefix, parsedCurChunks, recPartShas);
+                        if (!preManEv.ok) {
+                            summary.failed++;
+                            summary.items.push({
+                                key,
+                                outcome: 'reconcile_parts_missing_pins',
+                                cardRestored: false,
+                                deletedParts: 0,
+                                failedParts: 0,
+                                remainingParts: parsedCurChunks || -1,
+                            });
+                            continue;
+                        }
+                    }
+                    const liveManSha = String(task.manifestSha || curMan.sha || '');
+                    const liveManCommitId = String(task.manifestCommitId || curMan.lastCommitId || '');
+                    await Gitee.deleteFile(recManifestPath, liveManSha, 'reconcile revoke conflicted chunk manifest', {
+                        requireConditional: true,
+                        ...(liveManCommitId ? { expectedCommitId: liveManCommitId } : {}),
+                    });
+                    await finishReconcileCleanup('cleaned', 'reconcile_revoked_conflict', true);
+                    continue;
+                }
+
+                // A2) 首次旧卡物化建档（legacyMaterialize -> cards.json）发布与冲突恢复：
+                // - cleanup_staged：已由发布方自身中止，可直接按归属校验清理未引用临时副本（不触碰 cards.json）；
+                // - copy_staging / index_committing：
+                //   · 若云端尚无 cards.json（!idx）：绝不新建空 cards.json（避免旧版 0.14.0/0.14.1 将有原卡的目录误判为已删空而覆盖原卡！），
+                //     亦绝不删除仍可能被另一窗口迟到发布的临时副本 ⇒ 保守暂停回收、0 删 0 写并保留待办；
+                //   · 若云端已有 cards.json（idx !== null）：经同一权威索引判定 winner / dead 或在既有索引上条件作废后再决定清理！
+                // - legacy_materialize_conflict：已发布但源路径/副本分叉，保留双份内容与待办暴露冲突。
+                if (task.isLegacyMaterialize) {
+                    if ((task.stage === 'copy_staging' || task.stage === 'index_committing') && !idx) {
+                        summary.failed++;
+                        summary.items.push({
+                            key,
+                            outcome: 'failed',
+                            reason: 'legacy_materialize_fence_deferred',
+                            error: '首次多卡建档尚无云端索引且无法在不创建空索引的前提下证明另一窗口已停止发布，已保守暂停回收并保留临时副本与待办',
+                        });
+                        continue;
+                    }
+                    let curEntry = cards.find((c) => c && c.id === cardId) || null;
+                    let elig = (task.stage === 'cleanup_staged')
+                        ? 'dead'
+                        : __csEvalCardTaskEligibility(idx, task);
+                    if ((task.stage === 'copy_staging' || task.stage === 'index_committing')
+                        && (elig === 'eligible_create' || elig === 'eligible_update' || elig === 'eligible_takeover')) {
+                        const fenced = await __csFenceUnappliedCardPublish(charName, task);
+                        if (fenced.idx) {
+                            idx = fenced.idx;
+                            cards = Array.isArray(idx.cards) ? idx.cards : [];
+                            curEntry = cards.find((c) => c && c.id === cardId) || null;
+                        }
+                        elig = __csEvalCardTaskEligibility(idx, task);
+                    }
+                    if (elig !== 'winner') {
+                        if ((task.stage === 'copy_staging' || task.stage === 'index_committing') && elig !== 'dead') {
+                            throw new SyncError(`首次多卡建档待办尚未确认作废（${elig}），已停止清理临时副本`, {
+                                category: 'conflict', code: 'CARD_FENCE_INCOMPLETE', path: stagedPath || `sync/${charName}/cards.json`,
+                            });
+                        }
+                        const stillReferenced = Boolean(task.file && cards.some((c) => c && c.file === task.file));
+                        let cleanRes = { ok: true, outcome: 'absent' };
+                        if (stagedPath && !stillReferenced) {
+                            cleanRes = await __cleanupVerifiedUnreferencedStagedCopy(stagedPath, {
+                                expectedSha: task.sha || '',
+                                expectedMode: task.expectedMode || '',
+                                partPrefix: task.partPrefix || '',
+                                partChunks: Number(task.partChunks) || 0,
+                                partShas: task.partShas || null,
+                                expectedManifestSha: task.manifestSha || '',
+                                expectedManifestCommitId: task.manifestCommitId || '',
+                                manifestDeleteAttempted: Boolean(task.manifestDeleteAttempted),
+                                manifestDeleted: Boolean(task.manifestDeleted),
+                                onBeforeManifestDelete: async (parsedMan, curMan) => {
+                                    const nextPfx = String((parsedMan && parsedMan.partPrefix) || task.partPrefix || '').trim();
+                                    const nextChunks = Number((parsedMan && parsedMan.chunks) || task.partChunks || 0) || 0;
+                                    const nextManSha = String((curMan && curMan.sha) || task.manifestSha || '');
+                                    const nextManCid = String((curMan && curMan.lastCommitId) || task.manifestCommitId || '');
+                                    if (!task.manifestDeleteAttempted || nextPfx !== task.partPrefix || nextChunks !== (Number(task.partChunks) || 0) || nextManSha !== (task.manifestSha || '') || nextManCid !== (task.manifestCommitId || '')) {
+                                        await __csSetCardPendingOp(key, {
+                                            ...task,
+                                            partPrefix: nextPfx,
+                                            partChunks: nextChunks,
+                                            manifestSha: nextManSha,
+                                            manifestCommitId: nextManCid,
+                                            manifestDeleteAttempted: true,
+                                        }, {
+                                            strict: true, label: '记录分块临时副本唯一前缀与清单版本以支持断网续清',
+                                        });
+                                        task.partPrefix = nextPfx;
+                                        task.partChunks = nextChunks;
+                                        task.manifestSha = nextManSha;
+                                        task.manifestCommitId = nextManCid;
+                                        task.manifestDeleteAttempted = true;
+                                    }
+                                },
+                                onAfterManifestDelete: async () => {
+                                    if (!task.manifestDeleted) {
+                                        task.manifestDeleted = true;
+                                        await __csSetCardPendingOp(key, { ...task, manifestDeleteAttempted: true, manifestDeleted: true }, {
+                                            strict: false, label: '标记临时分块清单已删除',
+                                        });
+                                    }
+                                },
+                            });
+                        }
+                        if (!cleanRes.ok) {
+                            summary.failed++;
+                            const errMsg = cleanRes.outcome === 'recreated_manifest_conflict'
+                                ? '首次建档临时清单版本已变化且仍引用本次分块，为防止误删已保留清单、分块与恢复待办'
+                                : (cleanRes.outcome === 'ambiguous_manifest_delete_state'
+                                    ? '上次删除临时清单回执不明且无法证明当前清单未被重建，为防止误删已保留清单、分块与恢复待办，请核对后再处理'
+                                    : ((cleanRes.reason === 'missing_part_shas' || cleanRes.reason === 'missing_part_prefix_or_shas' || cleanRes.reason === 'missing_ownership_evidence')
+                                        ? '缺少整卡校验摘要、分块归属前缀或原写入分块版本校验记录，且云端仍存在暂存文件或分块，为防止误删已保留文件与恢复待办，请核对后再处理'
+                                        : '清理未引用首次建档临时副本失败，已保留待办供重试'));
+                            summary.items.push({ key, outcome: 'failed', reason: cleanRes.reason || cleanRes.outcome || 'cleanup_failed', error: errMsg });
+                            continue;
+                        }
+                        await __csClearCardPendingOp(key, task.ver);
+                        if (cleanRes.outcome === 'foreign_preserved') {
+                            summary.superseded++;
+                            summary.items.push({ key, outcome: 'legacy_materialize_copy_foreign_preserved', cleanedOk: true });
+                        } else {
+                            summary.cleaned++;
+                            summary.items.push({
+                                key,
+                                outcome: task.stage === 'copy_staging' ? 'legacy_materialize_copy_cleaned' : 'legacy_materialize_unapplied_cleaned',
+                                cleanedOk: true,
+                            });
+                        }
+                        continue;
+                    }
+                    const curMirMan = await Gitee.getText(`${base}/character.png.manifest.json`);
+                    if (curMirMan && curMirMan.content) {
+                        __assertNotBlockedLegacyV1Manifest(curMirMan.content, `${base}/character.png.manifest.json`, {
+                            storeAsSingle: true,
+                        });
+                    }
+                    const mirMatches = task.sha
+                        ? await __readCardContentMatchesSha(`${base}/character.png`, task.sha)
+                        : Boolean(await __readCardAuthoritySha(`${base}/character.png`));
+                    const stagedMatches = (stagedPath && task.sha)
+                        ? await __readCardContentMatchesSha(stagedPath, task.sha)
+                        : true;
+                    if (!mirMatches || !stagedMatches) {
+                        throw new SyncError(
+                            '首次多卡建档索引已发布，但旧版源路径或建档副本已被另一端更新为不同版本；为防止误覆盖或删卡已保留双份内容与恢复待办，请核对两份内容后再同步',
+                            {
+                                category: 'conflict',
+                                code: 'CARD_LEGACY_MATERIALIZE_CONFLICT',
+                                path: !stagedMatches ? stagedPath : `${base}/character.png`,
+                            },
+                        );
+                    }
+                    await __csClearCardPendingOp(key, task.ver);
+                    summary.recovered++;
+                    summary.items.push({ key, outcome: 'legacy_materialize_confirmed_intact' });
                     continue;
                 }
 
@@ -965,7 +1876,7 @@ export function createCharChatAdapter(deps) {
                         }
                     };
                     await verifyHandoverWin();
-                    const mirEntries = await Gitee.listEntries(base);
+                    const mirEntries = await Gitee.listEntries(base, { fresh: true });
                     const mSingle = mirEntries.find((e) => e && e.type === 'file' && e.name === 'character.png');
                     const mMan = mirEntries.find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
                     const curMirSnap = {
@@ -995,6 +1906,9 @@ export function createCharChatAdapter(deps) {
                             });
                             handoverPostRes = await __csPostWriteVerifyAndRepairMirror(charName, winEnt.id, winEnt);
                         } catch (hErr) {
+                            if (hErr && (hErr.code === 'CARD_LEGACY_V1_MIGRATION_BLOCKED' || hErr.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION')) {
+                                throw hErr;
+                            }
                             const isSup = Boolean(hErr && (hErr.code === 'CARD_MIRROR_SUPERSEDED' || __isCardConflictErr(hErr)));
                             if (isSup) {
                                 handoverPostRes = await __csPostWriteVerifyAndRepairMirror(charName, winEnt.id, winEnt);
@@ -1062,6 +1976,7 @@ export function createCharChatAdapter(deps) {
                         await __cleanupSupersededCardFile(prevPath, {
                             singleSha: task.prevSingleSha || null,
                             manifestSha: task.prevManifestSha || null,
+                            expectedSha: task.prevSha || '',
                         });
                     }
                     if (task.prevWorldFile && task.prevWorldFile !== curEntry.world) {
@@ -1094,7 +2009,7 @@ export function createCharChatAdapter(deps) {
                             }
                         };
                         await verifyWinner();
-                        const mirEntries = await Gitee.listEntries(base);
+                        const mirEntries = await Gitee.listEntries(base, { fresh: true });
                         const mSingle = mirEntries.find((e) => e && e.type === 'file' && e.name === 'character.png');
                         const mMan = mirEntries.find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
                         const curMirSnap = {
@@ -1118,6 +2033,9 @@ export function createCharChatAdapter(deps) {
                                 });
                                 winnerPostRes = await __csPostWriteVerifyAndRepairMirror(charName, cardId, curEntry);
                             } catch (mErr) {
+                                if (mErr && (mErr.code === 'CARD_LEGACY_V1_MIGRATION_BLOCKED' || mErr.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION')) {
+                                    throw mErr;
+                                }
                                 let supersededDuringMirror = Boolean(mErr && (mErr.code === 'CARD_MIRROR_SUPERSEDED' || __isCardConflictErr(mErr)));
                                 if (!supersededDuringMirror) {
                                     try {
@@ -1175,32 +2093,90 @@ export function createCharChatAdapter(deps) {
                     }
                     const stillReferenced = Boolean(task.file && cards.some((c) => c && c.file === task.file));
                     let cleanedOk = true;
+                    let cleanFailReason = '';
                     if (stagedPath && !stillReferenced) {
-                        cleanedOk = await __cleanupUnreferencedStagedVersion(stagedPath);
+                        const normalCleanRes = await __cleanupVerifiedUnreferencedStagedCopy(stagedPath, {
+                            expectedSha: task.sha || '',
+                            expectedMode: task.expectedMode || '',
+                            partPrefix: task.partPrefix || '',
+                            partChunks: Number(task.partChunks) || 0,
+                            partShas: task.partShas || null,
+                            expectedManifestSha: task.manifestSha || '',
+                            expectedManifestCommitId: task.manifestCommitId || '',
+                            manifestDeleteAttempted: Boolean(task.manifestDeleteAttempted),
+                            manifestDeleted: Boolean(task.manifestDeleted),
+                            onBeforeManifestDelete: async (parsedMan, curMan) => {
+                                const nextPfx = String((parsedMan && parsedMan.partPrefix) || task.partPrefix || '').trim();
+                                const nextChunks = Number((parsedMan && parsedMan.chunks) || task.partChunks || 0) || 0;
+                                const nextManSha = String((curMan && curMan.sha) || task.manifestSha || '');
+                                const nextManCid = String((curMan && curMan.lastCommitId) || task.manifestCommitId || '');
+                                if (!task.manifestDeleteAttempted || nextPfx !== task.partPrefix || nextChunks !== (Number(task.partChunks) || 0) || nextManSha !== (task.manifestSha || '') || nextManCid !== (task.manifestCommitId || '')) {
+                                    await __csSetCardPendingOp(key, {
+                                        ...task,
+                                        partPrefix: nextPfx,
+                                        partChunks: nextChunks,
+                                        manifestSha: nextManSha,
+                                        manifestCommitId: nextManCid,
+                                        manifestDeleteAttempted: true,
+                                    }, {
+                                        strict: true, label: '记录分块暂存卡唯一前缀与清单版本以支持断网续清',
+                                    });
+                                    task.partPrefix = nextPfx;
+                                    task.partChunks = nextChunks;
+                                    task.manifestSha = nextManSha;
+                                    task.manifestCommitId = nextManCid;
+                                    task.manifestDeleteAttempted = true;
+                                }
+                            },
+                            onAfterManifestDelete: async () => {
+                                if (!task.manifestDeleted) {
+                                    task.manifestDeleted = true;
+                                    await __csSetCardPendingOp(key, { ...task, manifestDeleteAttempted: true, manifestDeleted: true }, {
+                                        strict: false, label: '标记暂存分块清单已删除',
+                                    });
+                                }
+                            },
+                        });
+                        cleanedOk = Boolean(normalCleanRes && normalCleanRes.ok);
+                        if (!cleanedOk) cleanFailReason = String((normalCleanRes && (normalCleanRes.reason || normalCleanRes.outcome)) || 'cleanup_failed');
                     }
                     if (task.worldFile && !cards.some((c) => c && c.world === task.worldFile)) {
                         const worldCleanedOk = await __cleanupUnreferencedWorldFile(charName, task.worldFile, '', '', cards);
-                        if (!worldCleanedOk) cleanedOk = false;
+                        if (!worldCleanedOk) {
+                            cleanedOk = false;
+                            if (!cleanFailReason) cleanFailReason = 'world_cleanup_failed';
+                        }
                     }
-                    if (cleanedOk) {
-                        await __csClearCardPendingOp(key, task.ver);
+                    if (!cleanedOk) {
+                        summary.failed++;
+                        summary.items.push({ key, outcome: 'failed', reason: cleanFailReason || 'cleanup_failed', cleanedOk: false });
+                        continue;
                     }
+                    await __csClearCardPendingOp(key, task.ver);
                     const isSuperseded = Boolean(!fencedHere && curEntry && curEntry.ver && curEntry.ver !== task.prevVer && curEntry.ver !== task.ver);
                     if (isSuperseded) {
                         summary.superseded++;
-                        summary.items.push({ key, outcome: 'superseded_preserved_winner', cleanedOk });
+                        summary.items.push({ key, outcome: 'superseded_preserved_winner', cleanedOk: true });
                     } else {
                         summary.cleaned++;
-                        summary.items.push({ key, outcome: fencedHere ? 'fenced_and_cleaned' : 'unapplied_cleaned', cleanedOk });
+                        summary.items.push({ key, outcome: fencedHere ? 'fenced_and_cleaned' : 'unapplied_cleaned', cleanedOk: true });
                     }
                 }
             } catch (err) {
                 summary.failed++;
                 summary.items.push({ key, outcome: 'failed', error: String((err && err.message) || err) });
-                recordDiag('warn', 'card-recovery', `恢复角色卡待办失败（保留待办供重试）：${key}`, { error: String((err && err.message) || err) });
+                recordDiag('warn', 'card-recovery', '恢复角色卡待办失败（保留待办供重试）', { error: String((err && err.message) || err) });
             }
         }
         return summary;
+    }
+
+    function __shouldStoreCardSingle(cleanB64, forceVersioned = false) {
+        if (forceVersioned) return false;
+        if (typeof Gitee.isGithub === 'function' && Gitee.isGithub()) {
+            return decodedBase64ByteLength(cleanB64) <= GITHUB_CARD_SINGLE_MAX_BYTES;
+        }
+        return cleanB64.length <= CARD_CHUNK_CHARS;
     }
 
     // dirOrFile: 传目录(旧调用) → 目录下 character.png；传以 .png 结尾的完整路径(0.13.0 卡级) → 直接用（__cardFileOf 已抽离至 src/core/card-identity.js）
@@ -1214,12 +2190,41 @@ export function createCharChatAdapter(deps) {
         const cardSha = await __cardShaOfB64(cleanB64);
         const deferOldCleanup = Boolean(opts && opts.deferOldCleanup);
         const needPrevBodyForRollback = Boolean(opts && opts.capturePrevForRollback);
+        const storeAsSingle = __shouldStoreCardSingle(cleanB64, Boolean(opts && opts.forceVersioned));
+        // 仅单文件直写（createOnly 保护同路径）可按新鲜目录树跳过空单文件探针；
+        // 分块发布及强制版本化镜像写的是独立清单路径，写前必须实时回源核实单文件不存在，绝不以树缺失证明！
+        const allowSingleTreeMiss = Boolean(storeAsSingle && !needPrevBodyForRollback && opts && opts.expectedSnapshot && !opts.expectedSnapshot.singleSha);
 
         // 1) 写前快照当前权威版本（若调用方传入 expectedSnapshot，严禁把后读到的并发新版当作自己的写入基线！）
+        //    同时保守拒写任何未来未知版本清单（v > 2）与受保护的旧版 v1 固定分块迁移！
         const prevMan = await Gitee.getText(manifestPath);
+        let parsedPrevMan = null;
+        if (prevMan && prevMan.content) {
+            parsedPrevMan = __assertNotBlockedLegacyV1Manifest(prevMan.content, manifestPath, { storeAsSingle });
+        }
+        // 若写前已存在旧分块清单，在任何写入/迁移前锁定原分块名→SHA 快照！
+        let prevPinnedParts = null;
+        if (parsedPrevMan) {
+            try {
+                const prevTargetNames = new Set();
+                for (let i = 0; i < parsedPrevMan.chunks; i++) {
+                    prevTargetNames.add(`${parsedPrevMan.partPrefix}part-${String(i).padStart(4, '0')}`);
+                }
+                const prevPartList = await Gitee.listEntries(partsDir, { fresh: true });
+                const pMap = new Map();
+                for (const pe of (Array.isArray(prevPartList) ? prevPartList : [])) {
+                    if (pe && pe.type === 'file' && prevTargetNames.has(pe.name) && pe.sha) {
+                        pMap.set(pe.name, pe.sha);
+                    }
+                }
+                prevPinnedParts = pMap;
+            } catch {
+                prevPinnedParts = null; // 无法锁定快照时，对旧版 v1 可复用名自动保守保留，绝不盲删！
+            }
+        }
         const prevSingle = needPrevBodyForRollback
             ? await Gitee.getBase64(singlePath)
-            : await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath));
+            : await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath), allowSingleTreeMiss ? { allowTreeMiss: true } : undefined);
 
         if (opts && opts.expectedSnapshot) {
             const exp = opts.expectedSnapshot;
@@ -1235,7 +2240,7 @@ export function createCharChatAdapter(deps) {
             await opts.verifyBeforeCommit();
         }
 
-        if (cleanB64.length <= CARD_CHUNK_CHARS && !(opts && opts.forceVersioned)) {
+        if (storeAsSingle) {
             const putOpts = {
                 requireConditional: true,
                 ...(prevSingle && prevSingle.sha ? { sha: prevSingle.sha } : { createOnly: true }),
@@ -1246,7 +2251,12 @@ export function createCharChatAdapter(deps) {
             const newSingleSha = await Gitee.putBase64(singlePath, cleanB64, prevSingle && prevSingle.sha ? prevSingle.sha : undefined, 'sync card', putOpts);
 
             if (prevMan && prevMan.sha) {
-                // 缩小提交点：按写前快照 prevMan.sha 条件删除旧清单；
+                // 缩小提交点：在删除旧清单切换读版本之前，再次执行 verifyBeforeCommit 复核归属/多卡升级状态！
+                // 若在暂存小文件期间归属已变或复核读取失败：立即停止删除旧清单（0 DELETE）、不盲删暂存单文件，保留完整旧清单与旧分块！
+                if (opts && typeof opts.verifyBeforeCommit === 'function') {
+                    await opts.verifyBeforeCommit();
+                }
+                // 按写前快照 prevMan.sha 条件删除旧清单；
                 // 若删除抛错（含 503 丢回执 / 409），必须先回读 manifestPath：
                 //   · 仅当回读证实云端清单仍在（未生效）时，才回滚本次新单文件；
                 //   · 若清单已消失（shrinkLost 实际已生效）或回读自身失败，绝不删新单文件，保住至少一份完整可读版本！
@@ -1259,9 +2269,10 @@ export function createCharChatAdapter(deps) {
                     let confirmedManifestStillLive = false;
                     try {
                         const curManAfter = await Gitee.getText(manifestPath);
+                        if (curManAfter && curManAfter.content) __assertNotUnsupportedManifestText(curManAfter.content);
                         confirmedManifestStillLive = Boolean(curManAfter !== null && curManAfter !== undefined);
                     } catch {
-                        confirmedManifestStillLive = false; // 回读失败 ⇒ 结果不明 ⇒ 停止清理！
+                        confirmedManifestStillLive = false; // 回读失败或遇未知新版本 ⇒ 停止清理！
                     }
                     if (confirmedManifestStillLive) {
                         try {
@@ -1273,14 +2284,32 @@ export function createCharChatAdapter(deps) {
                     }
                     throw delManErr;
                 }
-                // 防 404 幂等删除双赢（doubleShrink）：核实当前单文件仍是本次写入的赢家，否则明确报冲突！
+                // 防 404 幂等删除双赢（doubleShrink）及旧客户端在删清单瞬间重写新分块清单：
+                // 核实当前单文件仍是本次写入的赢家 且 清单未重新出现接管读取，否则立即中止并报冲突（绝不误删对方新分块！）
                 const winnerSingle = await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath));
                 if (!winnerSingle || winnerSingle.sha !== newSingleSha) {
                     throw new SyncError('角色卡在缩小提交期间已被另一端更新为新版，本次上传未生效', {
                         category: 'conflict', code: 'CARD_SHRINK_SUPERSEDED', status: 409, path: singlePath,
                     });
                 }
-                const finalizeCleanup = async () => { await __cleanupCardVersionParts(partsDir, prevMan.content); };
+                const afterShrinkMan = await Gitee.getText(manifestPath);
+                if (afterShrinkMan !== null && afterShrinkMan !== undefined) {
+                    if (afterShrinkMan.content) __assertNotUnsupportedManifestText(afterShrinkMan.content);
+                    throw new SyncError('角色卡在迁移为单文件期间已被另一端重新写入分块版本，本次上传已中止以保护对方版本，请重试同步', {
+                        category: 'conflict', code: 'CARD_SHRINK_SUPERSEDED', status: 409, path: manifestPath,
+                    });
+                }
+                const finalizeCleanup = async () => {
+                    await __cleanupCardVersionParts(partsDir, prevMan.content, { manifestPath, pinnedParts: prevPinnedParts });
+                    // 清理尾声再次复核清单是否已被另一端（如旧客户端）重新接管：若已接管，不得把本次 A 报成当前可读赢家！
+                    const postCleanMan = await Gitee.getText(manifestPath);
+                    if (postCleanMan !== null && postCleanMan !== undefined) {
+                        if (postCleanMan.content) __assertNotUnsupportedManifestText(postCleanMan.content);
+                        throw new SyncError('角色卡在清理旧分块期间已被另一端重新写入分块版本，本次上传未生效，请重试同步', {
+                            category: 'conflict', code: 'CARD_SHRINK_SUPERSEDED', status: 409, path: manifestPath,
+                        });
+                    }
+                };
                 if (!deferOldCleanup) await finalizeCleanup();
                 const rollbackIfUnapplied = async () => {
                     // 仅当索引确认未发布时恢复旧清单并删除本次新单文件（条件写，绝不覆盖并发新版）
@@ -1294,6 +2323,7 @@ export function createCharChatAdapter(deps) {
                 // 原为小卡/空卡：写完后复核是否被并发升级为分块大卡，若是则显式报冲突而非双双假成功
                 const afterMan = await Gitee.getText(manifestPath);
                 if (afterMan !== null && afterMan !== undefined) {
+                    if (afterMan.content) __assertNotUnsupportedManifestText(afterMan.content);
                     throw new SyncError('角色卡在上传期间被另一端升级为大卡分块，本次小卡写入已中止，请重试', {
                         category: 'conflict', code: 'CARD_FORMAT_CONFLICT', status: 409, path: manifestPath,
                     });
@@ -1320,79 +2350,465 @@ export function createCharChatAdapter(deps) {
         // 大卡 → 独立版本前缀暂存分块，绝不原地覆盖旧版分块！
         const verPrefix = `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}-`;
         const total = Math.ceil(cleanB64.length / CARD_CHUNK_CHARS);
+        const man = JSON.stringify({ v: 2, chunks: total, chars: cleanB64.length, sha: cardSha, partPrefix: verPrefix });
+        const charMatch0 = /^sync\/([^/]+)\//.exec(singlePath);
+        const recCharName0 = (opts && opts.charName) || (charMatch0 ? charMatch0[1] : '');
+        const allowSingleReconcileRecord = Boolean(opts && opts.singleCardMode && recCharName0);
+        const isNoPrevManifestPublish = Boolean(!prevMan);
+        const isEmptyFirstPublish = Boolean(!prevMan && !(prevSingle && prevSingle.sha));
+        const prevSingleSha0 = (prevSingle && prevSingle.sha) || '';
+        let manCommitId = '';
+        let newManSha = '';
+
+        const expectedPartShas = {};
+        const recordPendingReconcile = async (shaOverride, commitIdOverride, extra = {}) => {
+            const preCommitOrphanOnly = Boolean(extra && extra.preCommitOrphanOnly);
+            if (!recCharName0) return;
+            if (!preCommitOrphanOnly && !allowSingleReconcileRecord) return;
+            const recKey = `${recCharName0}#__single__#${verPrefix}`;
+            await __csSetCardPendingOp(recKey, {
+                stage: 'single_conflict_reconcile',
+                backendSig: __csCardBackendSig(),
+                charName: recCharName0,
+                cardId: '__single__',
+                ver: verPrefix,
+                singlePath,
+                manifestPath,
+                manifestSha: shaOverride !== undefined ? String(shaOverride || '') : String(newManSha || ''),
+                manifestCommitId: commitIdOverride !== undefined ? String(commitIdOverride || '') : String(manCommitId || ''),
+                manifestContent: man,
+                partsDir,
+                partPrefix: verPrefix,
+                partChunks: total,
+                partShas: Object.keys(expectedPartShas).length ? { ...expectedPartShas } : null,
+                hadPrevSingle: Boolean(prevSingleSha0),
+                prevSingleSha: prevSingleSha0,
+                preCommitOrphanOnly,
+            }, { strict: false, label: preCommitOrphanOnly ? '记录废弃分块清理待恢复任务' : '记录分块提交并发冲突待恢复任务' }).catch(() => {});
+        };
+
         const writtenParts = [];
-        const cleanupStaged = async () => {
+        let attemptedPartsCount = 0;
+        let hadUncertainPartPut = false;
+        const cleanupStaged = async (cleanOpts = {}) => {
+            const discoverRemotePrefix = Boolean(
+                (cleanOpts && cleanOpts.discoverRemotePrefix)
+                || hadUncertainPartPut
+                || writtenParts.length < attemptedPartsCount
+            );
+            let deleted = 0;
+            let failed = 0;
+            const deletedPaths = new Set();
             for (const wp of writtenParts) {
                 try {
                     await Gitee.deleteFile(wp.path, wp.sha, 'rollback staged card chunk', {
                         requireConditional: true,
                         ...(wp.commitId ? { expectedCommitId: wp.commitId } : {}),
                     });
-                } catch { }
+                    deleted++;
+                    deletedPaths.add(wp.path);
+                } catch {
+                    failed++;
+                }
             }
+            if (discoverRemotePrefix) {
+                // 分块 PUT 曾出现丢回执或结果不明：按本次唯一 verPrefix 实时扫描真实残留，避免遗漏已落云但未登记的孤块！
+                try {
+                    const curMan = await Gitee.getText(manifestPath);
+                    const refCheck = __checkManifestPrefixCleanable(curMan, verPrefix);
+                    if (!refCheck.safeToClean) {
+                        return { ok: false, deleted, failed: Math.max(failed, 1), remaining: -1 };
+                    }
+                    const isOwnStagedPartName = __buildExactCardPartMatcher(verPrefix, total);
+                    const remList = (await Gitee.listEntries(partsDir, { fresh: true }))
+                        .filter((e) => e && e.type === 'file' && isOwnStagedPartName(e.name) && !deletedPaths.has(e.path));
+                    if (remList.length) {
+                        const postListMan = await Gitee.getText(manifestPath);
+                        const postListCheck = __checkManifestPrefixCleanable(postListMan, verPrefix);
+                        if (!postListCheck.safeToClean) {
+                            return { ok: false, deleted, failed: Math.max(failed, 1), remaining: remList.length };
+                        }
+                    }
+                    if (remList.length) {
+                        const evStaged = __csValidatePartShasEvidence(verPrefix, total, expectedPartShas, remList.map((e) => e.name));
+                        if (!evStaged.ok) {
+                            return { ok: false, deleted, failed: Math.max(failed, 1), remaining: remList.length };
+                        }
+                    }
+                    for (const re of remList) {
+                        const wantPartSha = String(expectedPartShas[re.name]);
+                        if (String(re.sha || '').toLowerCase() !== wantPartSha.toLowerCase()) continue;
+                        try {
+                            await Gitee.deleteFile(re.path, String(re.sha || wantPartSha), 'rollback lost-ack staged card chunk', { requireConditional: true });
+                            deleted++;
+                        } catch {
+                            failed++;
+                        }
+                    }
+                    const afterList = (await Gitee.listEntries(partsDir, { fresh: true }))
+                        .filter((e) => {
+                            if (!e || e.type !== 'file' || !isOwnStagedPartName(e.name)) return false;
+                            const pin = Object.prototype.hasOwnProperty.call(expectedPartShas, e.name) ? expectedPartShas[e.name] : '';
+                            if (!__csValidPartPinSha(pin)) return true;
+                            return String(e.sha || '').toLowerCase() === String(pin).toLowerCase();
+                        });
+                    return { ok: failed === 0 && afterList.length === 0, deleted, failed, remaining: afterList.length };
+                } catch {
+                    return { ok: false, deleted, failed: Math.max(failed, 1), remaining: -1 };
+                }
+            }
+            return { ok: failed === 0, deleted, failed, remaining: failed };
+        };
+        const cleanupStagedWithPendingFallback = async (errToFlag, cleanOpts = {}) => {
+            if (!writtenParts.length && !attemptedPartsCount) return { ok: true, deleted: 0, failed: 0, remaining: 0 };
+            const res = await cleanupStaged(cleanOpts);
+            if (!res.ok) {
+                await recordPendingReconcile('', '', { preCommitOrphanOnly: true });
+                if (errToFlag && typeof errToFlag === 'object') errToFlag.csPendingRecovery = true;
+                recordDiag('warn', 'card.commitGuard', '提交前中止时部分暂存分块清理未完成（已保留待办供重试）', {
+                    deleted: res.deleted,
+                    failed: res.failed,
+                });
+            }
+            return res;
         };
         const safeCleanupStagedAfterManifestFailure = async () => {
-            // 严禁在 manifest 提交结果不明（如 503 丢回执 putLost）时盲删已生效的新分块！
-            // 仅当回读明确证实 manifestPath 不存在或未引用本 verPrefix 时才清理暂存分块！
+            // 严禁在清单仍引用本前缀、损坏、未来版本或回读失败时误删分块！
+            // 统一使用 __checkManifestPrefixCleanable 严格解析清单，仅在明确未引用 verPrefix 时才清理暂存分块！
             let confirmedNotReferenced = false;
             try {
                 const curMan = await Gitee.getText(manifestPath);
-                if (curMan === null || curMan === undefined) {
-                    confirmedNotReferenced = true;
-                } else {
-                    const parsedCur = JSON.parse(String(curMan.content || ''));
-                    if (parsedCur && typeof parsedCur === 'object' && parsedCur.partPrefix !== verPrefix) {
-                        confirmedNotReferenced = true;
-                    }
-                }
+                const refCheck = __checkManifestPrefixCleanable(curMan, verPrefix);
+                confirmedNotReferenced = Boolean(refCheck.safeToClean);
             } catch {
-                confirmedNotReferenced = false; // 回读失败或清单损坏无法核实 ⇒ 停止清理！
+                confirmedNotReferenced = false; // 回读失败、未来版本或清单损坏无法核实 ⇒ 停止清理！
             }
-            if (confirmedNotReferenced) await cleanupStaged();
+            if (!confirmedNotReferenced) {
+                return { ok: false, confirmedNotReferenced: false, deleted: 0, failed: 0 };
+            }
+            const res = await cleanupStaged();
+            return { ...res, confirmedNotReferenced: true };
         };
 
+        // 首个分块上传前预先按确定性 gitBlobSha 计算全部分块内容版本，并通知调用方落盘独占前缀、数量与分块版本归属，
+        // 确保哪怕写完第 1~N-1 块进程即崩溃，后续恢复仍可按原内容版本精确条件回收并列举复核后结案！
+        const __partTextEnc = new TextEncoder();
+        for (let i = 0; i < total; i++) {
+            const partName = `${verPrefix}part-${String(i).padStart(4, '0')}`;
+            const sliceText = cleanB64.slice(i * CARD_CHUNK_CHARS, (i + 1) * CARD_CHUNK_CHARS);
+            expectedPartShas[partName] = await gitBlobSha(__partTextEnc.encode(sliceText));
+        }
+        if (opts && typeof opts.onBeforePartsUpload === 'function') {
+            await opts.onBeforePartsUpload({
+                partPrefix: verPrefix,
+                chunks: total,
+                partShas: { ...expectedPartShas },
+                manifestContent: man,
+            });
+        }
+
+        // Stage 3: GitHub Git Data API atomic chunked card publish (all chunks + manifest in 1 single commit,
+        // with cross-path preconditions on BOTH manifestPath AND singlePath + cards.json in single-card mode!).
+        if (
+            typeof Gitee.isBatchCommitEnabled === 'function'
+            && Gitee.isBatchCommitEnabled()
+            && typeof Gitee.captureBatchBase === 'function'
+            && typeof Gitee.commitBatch === 'function'
+        ) {
+            const batchBase = await Gitee.captureBatchBase();
+            if (batchBase && !batchBase.disabled && !batchBase.emptyRepo) {
+                const baseManMeta = await Gitee.getMetaAtBase(batchBase, manifestPath);
+                const baseSingleMeta = await Gitee.getMetaAtBase(batchBase, singlePath);
+                const wantManSha = (prevMan && prevMan.sha) ? String(prevMan.sha).toLowerCase() : null;
+                const wantSingleSha = prevSingleSha0 ? String(prevSingleSha0).toLowerCase() : null;
+                if (
+                    (baseManMeta.exists ? baseManMeta.sha : null) !== wantManSha
+                    || (baseSingleMeta.exists ? baseSingleMeta.sha : null) !== wantSingleSha
+                ) {
+                    throw new SyncError('角色卡存储版本在分块原子提交前已被另一端修改，已停止覆盖以保护新版', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: singlePath,
+                    });
+                }
+                if (opts && typeof opts.verifyBeforeCommit === 'function') {
+                    await opts.verifyBeforeCommit();
+                }
+                if (opts && typeof opts.onBeforeManifestCommit === 'function') {
+                    await opts.onBeforeManifestCommit({
+                        mode: 'chunked',
+                        partPrefix: verPrefix,
+                        chunks: total,
+                        partShas: { ...expectedPartShas },
+                        sha: cardSha,
+                    });
+                }
+                const batchFiles = [];
+                const batchPreconditions = [
+                    { path: manifestPath, expectedSha: wantManSha },
+                    { path: singlePath, expectedSha: wantSingleSha },
+                ];
+                if (opts && opts.singleCardMode && recCharName0) {
+                    batchPreconditions.push({ path: `sync/${recCharName0}/cards.json`, expectedSha: null });
+                }
+                for (let i = 0; i < total; i++) {
+                    const partName = `${verPrefix}part-${String(i).padStart(4, '0')}`;
+                    const slicePath = `${partsDir}/${partName}`;
+                    const sliceText = cleanB64.slice(i * CARD_CHUNK_CHARS, (i + 1) * CARD_CHUNK_CHARS);
+                    batchFiles.push({ path: slicePath, kind: 'text', content: sliceText });
+                    batchPreconditions.push({ path: slicePath, expectedSha: null });
+                }
+                batchFiles.push({ path: manifestPath, kind: 'text', content: man });
+
+                let fellBackToSingleApi = false;
+                try {
+                    const batchRes = await Gitee.commitBatch({
+                        baseSnapshot: batchBase,
+                        message: `card chunked atomic (${total} chunks)`,
+                        files: batchFiles,
+                        preconditions: batchPreconditions,
+                        allowLargeSingleObject: true,
+                    });
+                    if (batchRes && batchRes.applied) {
+                        newManSha = String((batchRes.fileShas && batchRes.fileShas[manifestPath]) || '');
+                        const finalizeCleanup = async () => {
+                            if (prevSingle && prevSingle.sha) {
+                                try {
+                                    await Gitee.deleteFile(singlePath, prevSingle.sha, 'remove superseded single card', {
+                                        requireConditional: true,
+                                        ...(prevSingle.lastCommitId ? { expectedCommitId: prevSingle.lastCommitId } : {}),
+                                    });
+                                } catch (delSingleErr) {
+                                    if (!prevMan && __isCardConflictErr(delSingleErr)) {
+                                        throw delSingleErr;
+                                    }
+                                }
+                            }
+                            if (prevMan && prevMan.content) {
+                                await __cleanupCardVersionParts(partsDir, prevMan.content, { manifestPath, pinnedParts: prevPinnedParts });
+                            }
+                        };
+                        if (!deferOldCleanup) {
+                            await finalizeCleanup();
+                        }
+                        const rollbackIfUnapplied = async () => {
+                            try {
+                                if (prevMan && prevMan.content) {
+                                    await Gitee.putText(manifestPath, prevMan.content, newManSha, 'restore card manifest after unapplied index', {
+                                        requireConditional: true, sha: newManSha,
+                                    });
+                                } else {
+                                    await Gitee.deleteFile(manifestPath, newManSha, 'rollback unapplied chunk manifest', {
+                                        requireConditional: true,
+                                    });
+                                }
+                                await __cleanupCardVersionParts(partsDir, man, { manifestPath, pinnedParts: new Map(Object.entries(expectedPartShas)) });
+                            } catch { }
+                        };
+                        return {
+                            mode: 'chunked',
+                            sha: newManSha,
+                            partPrefix: verPrefix,
+                            chunks: total,
+                            partShas: { ...expectedPartShas },
+                            atomicBatch: true,
+                            finalizeCleanup,
+                            rollbackIfUnapplied,
+                        };
+                    }
+                } catch (batchCardErr) {
+                    if (batchCardErr && (batchCardErr.code === 'BATCH_EMPTY_REPO' || batchCardErr.code === 'BATCH_DISABLED' || batchCardErr.code === 'BATCH_LIMIT_EXCEEDED')) {
+                        fellBackToSingleApi = true;
+                    } else if (isBatchAmbiguousError(batchCardErr)) {
+                        await recordPendingReconcile('', '');
+                        if (batchCardErr && typeof batchCardErr === 'object') batchCardErr.csPendingRecovery = true;
+                        throw batchCardErr;
+                    } else if (isBatchFallbackableError(batchCardErr)) {
+                        // Zero chunks landed on the branch! Report conflict cleanly without leaving orphan chunks.
+                        throw new SyncError('角色卡在分块原子提交期间已被另一端更新，本次上传已安全取消且无残留分块，请重试', {
+                            category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: singlePath, cause: batchCardErr,
+                        });
+                    } else {
+                        throw batchCardErr;
+                    }
+                }
+                if (!fellBackToSingleApi) {
+                    throw new SyncError('角色卡分块原子提交未完成，请重试', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: singlePath,
+                    });
+                }
+            }
+        }
+
         const __wrs = await csMapLimit(Array.from({ length: total }, (_, i) => i), csWriteConc(), async (i) => {
-            const slicePath = `${partsDir}/${verPrefix}part-${String(i).padStart(4, '0')}`;
+            const partName = `${verPrefix}part-${String(i).padStart(4, '0')}`;
+            const slicePath = `${partsDir}/${partName}`;
+            const sliceText = cleanB64.slice(i * CARD_CHUNK_CHARS, (i + 1) * CARD_CHUNK_CHARS);
             let partCommitId = '';
-            const pSha = await Gitee.putText(
-                slicePath,
-                cleanB64.slice(i * CARD_CHUNK_CHARS, (i + 1) * CARD_CHUNK_CHARS),
-                undefined,
-                `card chunk ${i}/${total}`,
-                { requireConditional: true, createOnly: true, onCommitId: (cid) => { partCommitId = String(cid || '').trim(); } },
-            );
-            writtenParts.push({ path: slicePath, sha: pSha, commitId: partCommitId });
+            attemptedPartsCount++;
+            try {
+                const pSha = await Gitee.putText(
+                    slicePath,
+                    sliceText,
+                    undefined,
+                    `card chunk ${i}/${total}`,
+                    { requireConditional: true, createOnly: true, onCommitId: (cid) => { partCommitId = String(cid || '').trim(); } },
+                );
+                if (pSha) expectedPartShas[partName] = String(pSha);
+                writtenParts.push({ name: partName, path: slicePath, sha: pSha, commitId: partCommitId });
+            } catch (putPartErr) {
+                hadUncertainPartPut = true;
+                try { expectedPartShas[partName] = await gitBlobSha(new TextEncoder().encode(sliceText)); } catch { }
+                throw putPartErr;
+            }
         });
         const __partErr = (__wrs || []).find((r) => r && r.e);
         if (__partErr) {
-            await cleanupStaged();
-            throw __partErr.e;   // 分块尚未提交清单 ⇒ 只清本次暂存分块，旧清单与旧分块 100% 完整保留！
+            await cleanupStagedWithPendingFallback(__partErr.e, { discoverRemotePrefix: true });
+            throw __partErr.e;   // 分块尚未提交清单 ⇒ 清完已知与丢回执落云暂存块（未清完留待办），旧清单与旧分块 100% 完整保留！
         }
 
         if (opts && typeof opts.verifyBeforeCommit === 'function') {
             try {
                 await opts.verifyBeforeCommit();
             } catch (vErr) {
-                await cleanupStaged();
+                await cleanupStagedWithPendingFallback(vErr);
                 throw vErr;
             }
         }
 
-        // 小卡→大卡升级提交前复核单文件未被并发改写
-        if (!prevMan && prevSingle && prevSingle.sha) {
-            const curSingle = await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath));
-            if (!curSingle || curSingle.sha !== prevSingle.sha) {
-                await cleanupStaged();
-                throw new SyncError('角色卡在分块上传期间已被另一端更新，本次上传已取消，请重试', {
+        // 暂存后、提交前实时复核单文件状态与写前快照一致（覆盖「空→有」并发新建及「已有单文件被改写」两种窗口！）
+        if (!prevMan) {
+            let curSingle = null;
+            try {
+                curSingle = await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath));
+            } catch (chkErr) {
+                await cleanupStagedWithPendingFallback(chkErr);
+                throw chkErr;
+            }
+            const expectedPrevSingleSha = prevSingleSha0 || null;
+            const actualCurSingleSha = (curSingle && curSingle.sha) || null;
+            if (actualCurSingleSha !== expectedPrevSingleSha) {
+                const conflictErr = new SyncError('角色卡在分块上传期间已被另一端更新，本次上传已取消，请重试', {
                     category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: singlePath,
                 });
+                await cleanupStagedWithPendingFallback(conflictErr);
+                throw conflictErr;
             }
         }
 
-        // 原子条件提交 manifest.json（带 v:2、sha、partPrefix）
-        const man = JSON.stringify({ v: 2, chunks: total, chars: cleanB64.length, sha: cardSha, partPrefix: verPrefix });
-        let manCommitId = '';
-        let newManSha = '';
+        // 受保护的安全撤销辅助函数：仅当实时回读证实 manifestPath 仍归本次发布（newManSha/man 未变、非未来版本）且归属未变时，
+        // 才按条件撤销本次新清单并清理未引用暂存件；遇未知版本、读错、回执不明、归属变化或分块清理未完成立即记待恢复并止步！
+        const trySafeRevokeOwnManifest = async (reasonLabel) => {
+            let curManNow = null;
+            try {
+                curManNow = await Gitee.getText(manifestPath);
+            } catch (readManErr) {
+                await recordPendingReconcile();
+                recordDiag('warn', 'card.commitGuard', '分块撤销前清单回读失败，已停止破坏性清理并记录待恢复', { code: String((readManErr && readManErr.code) || 'MANIFEST_READ_ERR') });
+                return { revoked: false, pending: true, error: readManErr };
+            }
+            if (curManNow && curManNow.content) {
+                try {
+                    __assertNotUnsupportedManifestText(curManNow.content);
+                } catch (futureErr) {
+                    recordDiag('warn', 'card.commitGuard', '分块撤销前检测到未知新版本清单，已停止破坏性清理', { code: futureErr.code });
+                    return { revoked: false, pending: false, error: futureErr };
+                }
+            }
+            const stillOwnManifest = Boolean(
+                curManNow
+                && curManNow.content === man
+                && (!newManSha || curManNow.sha === newManSha)
+                && (!manCommitId || !curManNow.lastCommitId || curManNow.lastCommitId === manCommitId)
+            );
+            if (!stillOwnManifest) {
+                const refCheck = __checkManifestPrefixCleanable(curManNow, verPrefix);
+                if (!refCheck.safeToClean) {
+                    // 清单正文变化但仍引用同一前缀或无法解析 ⇒ 禁止删块、不撤销不确定归属清单！
+                    return { revoked: false, pending: false };
+                }
+                const cleanSt = await cleanupStagedWithPendingFallback(null);
+                if (!cleanSt.ok) {
+                    return { revoked: false, pending: true };
+                }
+                return { revoked: false, pending: false };
+            }
+            if (opts && typeof opts.verifyBeforeCommit === 'function') {
+                try {
+                    await opts.verifyBeforeCommit();
+                } catch (ownErr) {
+                    await recordPendingReconcile(curManNow.sha, curManNow.lastCommitId || manCommitId);
+                    recordDiag('warn', 'card.commitGuard', '分块撤销前归属复核变化或失败，已停止破坏性清理', { code: String((ownErr && ownErr.code) || 'OWNERSHIP_CHANGED') });
+                    return { revoked: false, pending: true, error: ownErr };
+                }
+            }
+            const delSha = String(newManSha || curManNow.sha || '');
+            const delCid = String(manCommitId || curManNow.lastCommitId || '');
+            try {
+                await Gitee.deleteFile(manifestPath, delSha, reasonLabel || 'rollback conflicted chunk manifest', {
+                    requireConditional: true,
+                    ...(delCid ? { expectedCommitId: delCid } : {}),
+                });
+            } catch (delManErr) {
+                await safeCleanupStagedAfterManifestFailure();
+                await recordPendingReconcile(delSha, delCid);
+                recordDiag('warn', 'card.commitGuard', '条件撤销冲突清单未确认，已保留待恢复任务并停止盲清', { code: String((delManErr && delManErr.code) || 'MANIFEST_REVOKE_ERR') });
+                return { revoked: false, pending: true, error: delManErr };
+            }
+            const cleanAfterDel = await safeCleanupStagedAfterManifestFailure();
+            if (!cleanAfterDel.ok) {
+                await recordPendingReconcile(delSha, delCid);
+                recordDiag('warn', 'card.commitGuard', '冲突清单已撤销，但部分暂存分块清理未完成（已保留待办供重试）', {
+                    deleted: cleanAfterDel.deleted,
+                    failed: cleanAfterDel.failed,
+                });
+                return { revoked: true, pending: true };
+            }
+            return { revoked: true, pending: false };
+        };
+
+        // 提交后并发单文件复核：同时覆盖空态首传（!prevSingleSha0）与已有单文件改大（prevSingleSha0 变更）两种路径！
+        const verifyPostCommitNoConcurrentSingle = async (fromLostAck = false) => {
+            let postSingle = null;
+            try {
+                postSingle = await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath));
+            } catch (postChkErr) {
+                await recordPendingReconcile();
+                recordDiag('warn', 'card.commitGuard', '分块提交后复核并发单文件读错，已停止清理并记录待恢复', { code: String((postChkErr && postChkErr.code) || 'POST_CHECK_ERR') });
+                if (postChkErr && typeof postChkErr === 'object') postChkErr.csPendingRecovery = true;
+                throw postChkErr;
+            }
+            const hasConflictingSingle = Boolean(
+                postSingle && postSingle.sha && (!prevSingleSha0 || postSingle.sha !== prevSingleSha0)
+            );
+            if (hasConflictingSingle) {
+                const rev = await trySafeRevokeOwnManifest(fromLostAck ? 'revoke lost-ack conflicted chunk manifest' : 'revoke last-window conflicted chunk manifest');
+                if (rev && rev.error && rev.error.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') {
+                    throw rev.error;
+                }
+                const err = new SyncError('角色卡在分块提交瞬间已被另一端更新为单文件版本，本次分块上传已安全中止以保护对方版本，请重试同步', {
+                    category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: singlePath,
+                });
+                if (rev && rev.pending) err.csPendingRecovery = true;
+                throw err;
+            }
+        };
+
+        // 提交清单前先将本次唯一前缀、分块数与全部已确认的原写入分块版本交给外层落盘（确保清单 PUT 丢回执异常路径也拥有完整归属证据！）
+        if (opts && typeof opts.onBeforeManifestCommit === 'function') {
+            try {
+                await opts.onBeforeManifestCommit({
+                    mode: 'chunked',
+                    partPrefix: verPrefix,
+                    chunks: total,
+                    partShas: { ...expectedPartShas },
+                    sha: cardSha,
+                });
+            } catch (preCommitPinErr) {
+                await cleanupStagedWithPendingFallback(preCommitPinErr);
+                throw preCommitPinErr;
+            }
+        }
+
         try {
             newManSha = await Gitee.putText(manifestPath, man, prevMan && prevMan.sha ? prevMan.sha : undefined, 'card chunked manifest', {
                 requireConditional: true,
@@ -1401,8 +2817,56 @@ export function createCharChatAdapter(deps) {
                 onCommitId: (cid) => { manCommitId = String(cid || '').trim(); },
             });
         } catch (manErr) {
-            await safeCleanupStagedAfterManifestFailure();
+            if (isNoPrevManifestPublish) {
+                // 无旧清单发布（空态首传 putLost/putLostReadError/putRefused/putLostSolo + 已有单文件改大 growLost/growLostReadError/growSolo）：
+                // 实时回读并按严格解析区分「明确未引用」与「仍引用本前缀/损坏/未来版本」，严禁仅因正文重排而误删分块！
+                let liveMan = null;
+                let readbackFailed = false;
+                try {
+                    liveMan = await Gitee.getText(manifestPath);
+                } catch (rbErr) {
+                    readbackFailed = true;
+                    await recordPendingReconcile('', '');
+                    recordDiag('warn', 'card.commitGuard', '分块清单写入结果不明且回读失败，已保留待恢复任务并停止盲清', { code: String((rbErr && rbErr.code) || 'PUT_LOST_READ_ERR') });
+                    if (manErr && typeof manErr === 'object') manErr.csPendingRecovery = true;
+                }
+                if (readbackFailed) {
+                    throw manErr;
+                }
+                if (!liveMan) {
+                    // 明确未写入云端（putRefused）⇒ 清理本次未引用暂存分块；若清理未清完则留待办供重试
+                    await cleanupStagedWithPendingFallback(manErr);
+                    throw manErr;
+                }
+                if (liveMan.content) __assertNotUnsupportedManifestText(liveMan.content);
+                if (liveMan.content === man) {
+                    // 清单已真实落云且正文完全吻合（putLost / putLostSolo / growLost / growSolo）⇒ 绑定实时版本进入并发单文件复核！
+                    newManSha = String(liveMan.sha || '');
+                    manCommitId = String(liveMan.lastCommitId || '');
+                    await verifyPostCommitNoConcurrentSingle(true);
+                    // 无并发单文件变更（putLostSolo / growSolo）：保留 A 端已完整写入的清单与分块，原样抛出写错供调用方感知
+                    throw manErr;
+                }
+                // 正文不完全一致（如外部工具重排 JSON / 增补字段 / 清单损坏 / 他端抢先创建不同前缀清单）：
+                // 仅当严格解析证实清单明确未引用本 verPrefix 时才清理暂存分块；同前缀/不可解析/未知版本一律 0 误删且不撤销不确定归属清单！
+                const refCheck = __checkManifestPrefixCleanable(liveMan, verPrefix);
+                if (refCheck.safeToClean) {
+                    await cleanupStagedWithPendingFallback(manErr);
+                }
+                throw manErr;
+            }
+            const cleanResPrev = await safeCleanupStagedAfterManifestFailure();
+            if (cleanResPrev.confirmedNotReferenced && !cleanResPrev.ok) {
+                await recordPendingReconcile('', '', { preCommitOrphanOnly: true });
+                if (manErr && typeof manErr === 'object') manErr.csPendingRecovery = true;
+            }
             throw manErr;
+        }
+
+        // 最后窗口防双赢复核：写前无清单且无单文件（!prevMan && !prevSingle）时，
+        // 若另一端在提交清单前一瞬并发创建了单文件，安全撤销本次新清单并显式报冲突，确保对方已确认的单文件不被遮蔽！
+        if (isEmptyFirstPublish) {
+            await verifyPostCommitNoConcurrentSingle(false);
         }
 
         const finalizeCleanup = async () => {
@@ -1414,13 +2878,10 @@ export function createCharChatAdapter(deps) {
                     });
                 } catch (delSingleErr) {
                     if (__isCardConflictErr(delSingleErr)) {
-                        try {
-                            await Gitee.deleteFile(manifestPath, newManSha, 'rollback conflicted grow manifest', {
-                                requireConditional: true,
-                                ...(manCommitId ? { expectedCommitId: manCommitId } : {}),
-                            });
-                        } catch { }
-                        await safeCleanupStagedAfterManifestFailure();
+                        const rev = await trySafeRevokeOwnManifest('rollback conflicted grow manifest');
+                        if (rev && rev.pending && delSingleErr && typeof delSingleErr === 'object') {
+                            delSingleErr.csPendingRecovery = true;
+                        }
                         throw delSingleErr;
                     }
                     throw delSingleErr;
@@ -1434,7 +2895,7 @@ export function createCharChatAdapter(deps) {
                 } catch { }
             }
             if (prevMan && prevMan.content) {
-                await __cleanupCardVersionParts(partsDir, prevMan.content);
+                await __cleanupCardVersionParts(partsDir, prevMan.content, { manifestPath, pinnedParts: prevPinnedParts });
             }
         };
 
@@ -1457,7 +2918,7 @@ export function createCharChatAdapter(deps) {
             } catch { }
             await safeCleanupStagedAfterManifestFailure();
         };
-        return { mode: 'chunked', chunks: total, sha: cardSha, partPrefix: verPrefix, finalizeCleanup, rollbackIfUnapplied };
+        return { mode: 'chunked', chunks: total, sha: cardSha, partPrefix: verPrefix, partShas: { ...expectedPartShas }, manifestSha: newManSha, manifestCommitId: manCommitId, finalizeCleanup, rollbackIfUnapplied };
     }
 
     async function __cardGetSmart(dirOrFile) {
@@ -1477,8 +2938,8 @@ export function createCharChatAdapter(deps) {
                 throw new SyncError(`角色卡分块长度不一致（期望 ${man.chars}，实际 ${b64.length}）`, { category: 'integrity', code: 'CARD_LENGTH_MISMATCH' });
             }
             if (man.v === 2) {
-                const actualSha = await __cardShaOfB64(b64);
-                if (actualSha !== man.sha) {
+                const actualSha = (await __cardShaOfB64(b64)).toLowerCase();
+                if (actualSha !== String(man.sha || '').toLowerCase()) {
                     throw new SyncError(`角色卡分块内容校验不一致（期望 ${man.sha.slice(0, 8)}，实际 ${actualSha.slice(0, 8)}）`, { category: 'integrity', code: 'CARD_HASH_MISMATCH' });
                 }
             }
@@ -1584,37 +3045,342 @@ export function createCharChatAdapter(deps) {
             return same;
         } catch { return false; }
     }
+    function __hasPendingCardOpsFor(charName, cardId) {
+        const curSig = __csCardBackendSig();
+        for (const [, rec] of __csAllPendingCardEntries()) {
+            if (rec.charName !== charName || rec.cardId !== cardId) continue;
+            if (rec.backendSig && rec.backendSig !== curSig) continue;
+            return true;
+        }
+        return false;
+    }
+
+    function __computeForceVersionedMirror({ primary, idx, entry, mirrorSnap, localCardSha, prevForce = false }) {
+        if (prevForce) return true;
+        if (!primary) return false;
+        const activeLease = Boolean(entry && entry.deleting);
+        const retiredShas = Array.isArray(entry && entry.retiredBareShas)
+            ? entry.retiredBareShas.filter((x) => typeof x === 'string' && x).map((x) => x.toLowerCase())
+            : [];
+        const retiredHit = Boolean(localCardSha && retiredShas.includes(String(localCardSha).toLowerCase()));
+        const epochActive = Boolean(Number((idx && idx.mirrorEpoch) || 0) > 0);
+        const snap = mirrorSnap || { singleSha: null, manifestSha: null };
+        const lagging = Boolean(
+            entry && entry.ver && !entry.legacy && !String(entry.ver).startsWith('cv-mat-') && entry.sha
+            && !snap.manifestSha && snap.singleSha
+            && /^[0-9a-f]{40}$/i.test(String(snap.singleSha))
+            && String(snap.singleSha).toLowerCase() !== String(entry.sha).toLowerCase()
+        );
+        return Boolean(activeLease || retiredHit || epochActive || lagging);
+    }
+
+    function __assertMultiCardSnapshotStable(freshIdx, origIdx, origEntry, expectedPrimary, pathHint, code, opts = {}) {
+        const forbidDeleting = Boolean(opts && opts.forbidDeleting);
+        const freshEnt = freshIdx && Array.isArray(freshIdx.cards)
+            ? freshIdx.cards.find((c) => c && c.id === origEntry.id)
+            : null;
+        const samePrimary = Boolean(freshIdx && (freshIdx.primary === origEntry.id) === Boolean(expectedPrimary));
+        const sameMirrorEpoch = Boolean(freshIdx && (Number(freshIdx.mirrorEpoch) || 0) === (Number(origIdx && origIdx.mirrorEpoch) || 0));
+        const sameFenceEpoch = Boolean(freshEnt && (Number(freshEnt.fenceEpoch) || 0) === (Number(origEntry.fenceEpoch) || 0));
+        const sameDeleting = Boolean(freshEnt && Boolean(freshEnt.deleting) === Boolean(origEntry.deleting) && (!forbidDeleting || !freshEnt.deleting));
+        const sameWorldName = Boolean(freshEnt && String(freshEnt.worldName || '') === String(origEntry.worldName || ''));
+        const sameRetired = Boolean(
+            freshEnt
+            && JSON.stringify(Array.isArray(freshEnt.retiredBareShas) ? freshEnt.retiredBareShas : [])
+                === JSON.stringify(Array.isArray(origEntry.retiredBareShas) ? origEntry.retiredBareShas : [])
+        );
+        if (!freshIdx || !freshEnt || !__isSameCardVersion(freshEnt, origEntry) || !samePrimary || !sameMirrorEpoch || !sameFenceEpoch || !sameDeleting || !sameWorldName || !sameRetired) {
+            throw new SyncError(`角色卡(${origEntry.id})在同步期间状态已被另一端更新或切换，已安全中止以避免覆盖新版`, {
+                category: 'conflict', code: code || 'CARD_MIRROR_SUPERSEDED', status: 409, path: pathHint,
+            });
+        }
+        return { freshIdx, freshEnt };
+    }
+
+    // 严格核验单个云端角色卡存储对象（单文件或 v2 分块）与本地字节完全一致且无缺块/篡改/双态/缩小残留：
+    // - 任何网络/5xx/401/403/超时读错直接抛出（0 写入中止），绝不静默吞错或误触发覆盖；
+    // - 未来未知新版本清单（v > 2）直接拒绝写入并提示升级，绝不降级覆盖；
+    // - 目录列表一律传 { fresh: true } 绕过陈旧树缓存，并逐块比对本地 base64 切片字节的 gitBlobSha，
+    //   校验完成后复核清单快照与双态未发生变化（消除清单与分块跨版本 TOCTOU）！
+    async function __verifyCardObjectComplete(filePath, cleanB64, localCardSha, opts = {}) {
+        const forceVersioned = Boolean(opts && opts.forceVersioned);
+        const manifestPath = `${filePath}.manifest.json`;
+        const partsDir = `${filePath}.parts`;
+        const slashIdx = filePath.lastIndexOf('/');
+        const parentDir = slashIdx > 0 ? filePath.slice(0, slashIdx) : '';
+        const baseName = slashIdx > 0 ? filePath.slice(slashIdx + 1) : filePath;
+
+        const parentEntries = await Gitee.listEntries(parentDir, { fresh: true });
+        const singleEntry = (Array.isArray(parentEntries) ? parentEntries : [])
+            .find((e) => e && e.type === 'file' && e.name === baseName) || null;
+        const manifestEntry = (Array.isArray(parentEntries) ? parentEntries : [])
+            .find((e) => e && e.type === 'file' && e.name === `${baseName}.manifest.json`) || null;
+        const mf = manifestEntry ? await Gitee.getText(manifestPath) : null;
+        const singleSha = (singleEntry && singleEntry.sha) || null;
+        const manifestSha = (mf && mf.sha) || (manifestEntry && manifestEntry.sha) || null;
+
+        if (mf && singleEntry) {
+            // 双态时仍须检查清单是否为未来未知版本（若是 v>2 绝不覆盖！）
+            try { __parseCardManifestStrict(mf.content); } catch (e) {
+                if (e && e.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') throw e;
+            }
+            return { complete: false, reason: 'double_state', singleSha, manifestSha };
+        }
+        if (!mf && !singleEntry) {
+            return { complete: false, reason: 'missing', singleSha: null, manifestSha: null };
+        }
+        if (!mf && singleEntry) {
+            if (forceVersioned) return { complete: false, reason: 'force_versioned', singleSha, manifestSha: null };
+            if (!__shouldStoreCardSingle(cleanB64, false)) return { complete: false, reason: 'needs_chunking', singleSha, manifestSha: null };
+            if (singleSha && String(singleSha).toLowerCase() === String(localCardSha).toLowerCase()) {
+                const parentAfterSingle = await Gitee.listEntries(parentDir, { fresh: true });
+                const mfEntryAfterSingle = (Array.isArray(parentAfterSingle) ? parentAfterSingle : [])
+                    .find((e) => e && e.type === 'file' && e.name === `${baseName}.manifest.json`) || null;
+                if (mfEntryAfterSingle) {
+                    const mfAfterSingle = await Gitee.getText(manifestPath);
+                    if (mfAfterSingle && mfAfterSingle.content) {
+                        try { __parseCardManifestStrict(mfAfterSingle.content); } catch (e) {
+                            if (e && e.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') throw e;
+                        }
+                    }
+                    throw new SyncError('角色卡在校验期间已被另一端更新为分块格式，已停止跳过与覆盖以保护新版，请重试同步', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: manifestPath,
+                    });
+                }
+                const singleAfterSingle = (Array.isArray(parentAfterSingle) ? parentAfterSingle : [])
+                    .find((e) => e && e.type === 'file' && e.name === baseName) || null;
+                if (!singleAfterSingle || String(singleAfterSingle.sha || '').toLowerCase() !== String(singleSha).toLowerCase()) {
+                    throw new SyncError('角色卡在校验期间已被另一端更新或删除，已停止跳过与覆盖以保护新版，请重试同步', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: filePath,
+                    });
+                }
+                return { complete: true, mode: 'single', singleSha, manifestSha: null };
+            }
+            return { complete: false, reason: 'sha_mismatch', singleSha, manifestSha: null };
+        }
+        // mf && !singleEntry：分块大卡或版本化镜像——先解析清单，未来未知版本一律中止拒写！
+        let man;
+        try {
+            man = __parseCardManifestStrict(mf.content);
+        } catch (parseErr) {
+            if (parseErr && parseErr.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') {
+                throw parseErr;
+            }
+            recordDiag('warn', 'card.verify', '角色卡分块清单损坏，已转入修复重传', {
+                code: String((parseErr && parseErr.code) || 'CARD_MANIFEST_CORRUPT'),
+            });
+            return { complete: false, reason: 'manifest_corrupt', singleSha: null, manifestSha };
+        }
+        if (cleanB64.length <= CARD_CHUNK_CHARS && !forceVersioned) {
+            return { complete: false, reason: 'shrunk_to_single', singleSha: null, manifestSha };
+        }
+        const expectedChunks = Math.ceil(cleanB64.length / CARD_CHUNK_CHARS);
+        if (
+            man.v !== 2
+            || String(man.sha || '').toLowerCase() !== String(localCardSha).toLowerCase()
+            || man.chars !== cleanB64.length
+            || man.chunks !== expectedChunks
+        ) {
+            return { complete: false, reason: 'manifest_mismatch', singleSha: null, manifestSha };
+        }
+        const partEntries = await Gitee.listEntries(partsDir, { fresh: true });
+        const partMap = new Map();
+        for (const pe of (Array.isArray(partEntries) ? partEntries : [])) {
+            if (pe && pe.type === 'file' && pe.name) {
+                partMap.set(pe.name, String(pe.sha || '').toLowerCase());
+            }
+        }
+        const enc = new TextEncoder();
+        for (let i = 0; i < expectedChunks; i++) {
+            const pname = `${man.partPrefix}part-${String(i).padStart(4, '0')}`;
+            const remotePartSha = partMap.get(pname);
+            if (!remotePartSha || !/^[0-9a-f]{40}$/i.test(remotePartSha)) {
+                return { complete: false, reason: 'part_missing', missingPart: pname, singleSha: null, manifestSha };
+            }
+            const slice = cleanB64.slice(i * CARD_CHUNK_CHARS, (i + 1) * CARD_CHUNK_CHARS);
+            const expectedPartSha = (await gitBlobSha(enc.encode(slice))).toLowerCase();
+            if (remotePartSha !== expectedPartSha) {
+                return { complete: false, reason: 'part_sha_mismatch', corruptPart: pname, singleSha: null, manifestSha };
+            }
+        }
+        // 校验完成后复核同一清单快照与双态未发生变化（防止检查期间清单被切换到另一前缀导致后续下载缺失分块！）
+        const mfAfter = await Gitee.getText(manifestPath);
+        const parentAfter = await Gitee.listEntries(parentDir, { fresh: true });
+        const singleAfter = (Array.isArray(parentAfter) ? parentAfter : [])
+            .find((e) => e && e.type === 'file' && e.name === baseName) || null;
+        if (!mfAfter || mfAfter.sha !== mf.sha || mfAfter.content !== mf.content || singleAfter) {
+            if (mfAfter && mfAfter.content) {
+                try { __parseCardManifestStrict(mfAfter.content); } catch (e) {
+                    if (e && e.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') throw e;
+                }
+            }
+            throw new SyncError('角色卡清单在校验期间已被另一端修改，已停止跳过与覆盖以保护新版，请重试同步', {
+                category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: manifestPath,
+            });
+        }
+        return { complete: true, mode: 'chunked', singleSha: null, manifestSha, partPrefix: man.partPrefix };
+    }
+
     // 上传单张角色卡（0.13.0 卡级）。
     //  单卡模式（名字下只有这一张卡）：与 0.12.x 完全一致——写 sync/<名>/character.png，不产 cards.json / cards/ 文件。
     //  卡级模式（名字下 ≥2 张卡）：每张卡各有云端身份 cards/<id>.png；主卡额外镜像一份到老路径 character.png。
     async function exportCharacter(charName, worldName, opts = {}) {
+        const detailOut = (opts && opts.detailOut && typeof opts.detailOut === 'object') ? opts.detailOut : null;
+        const quiet = Boolean(opts && opts.quiet);
+        const setDetail = (cardAction, worldAction, worldReason = '') => {
+            if (!detailOut) return;
+            detailOut.cardAction = cardAction;
+            detailOut.worldAction = worldAction;
+            detailOut.worldReason = worldReason;
+        };
         const avatar = getAvatarFor(charName, opts.avatar);
         if (!avatar) throw new Error('无法解析角色头像，找不到角色「' + charName + '」');
         const stem = __stemOf(avatar);
         const base = `sync/${charName}`;
         const cardB64 = String(await getCharacterCardB64(charName, avatar)).replace(/\s/g, '');
         const localCardSha = await __cardShaOfB64(cardB64);
-        const idx0 = await __cardsLoad(charName, true, { strict: true });
+        const idx0 = await __cardsLoad(charName, true, { strict: true, allowTreeMiss: true });
         // 只要云端已存在 cards.json（含删空后保留的极简版本化空索引），一律沿用卡级权威路径承接单调 rev 与 createFenceEpoch；
         // 从未建过 cards.json（idx0 === null）且单卡的用户零感知保持原单卡模式！
         const useCardIndex = __isMultiCard(charName, idx0) || Boolean(idx0);
 
-        // ── 单卡模式：路径/文件/行为与 0.12.x 完全一致（老用户零感知）──
+        // ── 单卡模式：路径/文件/行为与 0.12.x 完全一致（老用户零感知），完整核验 + 跳过前/提交后归属复核 ──
         if (!useCardIndex) {
             const cardPath = `${base}/character.png`;
-            let cloudCardSha = null;
-            let hasLegacyManifest = false;
-            for (const e of await Gitee.listEntries(base)) {
-                if (e && e.type === 'file' && e.name === 'character.png') cloudCardSha = e.sha;
-                if (e && e.type === 'file' && e.name === 'character.png.manifest.json') hasLegacyManifest = true;
+            const assertStillSingleCard = async (phase) => {
+                const upgradedIdx = await __cardsLoad(charName, true, { strict: true });
+                if (upgradedIdx) {
+                    recordDiag('warn', 'card.singleGuard', '检测到单卡同步期间角色已被另一端升级为多卡模式，已安全中止', { phase });
+                    throw new SyncError(`角色「${charName}」在同步期间已被另一端升级为同名多卡模式，已停止单卡操作以保护新版，请重试同步`, {
+                        category: 'conflict', code: 'CARD_UPGRADED_TO_MULTI', status: 409, path: `${base}/cards.json`,
+                    });
+                }
+            };
+            const singleCheck = await __verifyCardObjectComplete(cardPath, cardB64, localCardSha, { forceVersioned: false });
+
+            // Stage 3 (Unit 4): Single-card mode atomic 2-in-1 commit (character.png + world.json in 1 commit)
+            // when GitHub batch commit is enabled, card fits single-file (<=16 MiB), no old chunk manifest,
+            // and bound worldbook also needs upload. Pins cards.json:null + manifest:null + card + world against ONE baseCommitSha!
+            if (
+                !singleCheck.complete
+                && __shouldStoreCardSingle(cardB64, false)
+                && !singleCheck.manifestSha
+                && worldName
+                && typeof Gitee.isBatchCommitEnabled === 'function'
+                && Gitee.isBatchCommitEnabled()
+                && typeof Gitee.captureBatchBase === 'function'
+                && typeof Gitee.commitBatch === 'function'
+            ) {
+                const wReadBatch = await __csReadHostWorld(worldName, { syncCache: true });
+                if (wReadBatch.status === 'ok') {
+                    const batchBase = await Gitee.captureBatchBase();
+                    if (batchBase && !batchBase.disabled && !batchBase.emptyRepo) {
+                        const cardsMeta = await Gitee.getMetaAtBase(batchBase, `${base}/cards.json`);
+                        if (cardsMeta.exists) {
+                            recordDiag('warn', 'card.singleGuard', '检测到单卡原子同步前角色已被另一端升级为多卡模式，已安全中止', { phase: 'batch_base' });
+                            throw new SyncError(`角色「${charName}」在同步期间已被另一端升级为同名多卡模式，已停止单卡操作以保护新版，请重试同步`, {
+                                category: 'conflict', code: 'CARD_UPGRADED_TO_MULTI', status: 409, path: `${base}/cards.json`,
+                            });
+                        }
+                        const manMeta = await Gitee.getMetaAtBase(batchBase, `${cardPath}.manifest.json`);
+                        const curSingleMeta = await Gitee.getMetaAtBase(batchBase, cardPath);
+                        const wantSingleSha = singleCheck.singleSha ? String(singleCheck.singleSha).toLowerCase() : null;
+                        if (!manMeta.exists && (curSingleMeta.exists ? curSingleMeta.sha : null) === wantSingleSha) {
+                            const wp = `${base}/world.json`;
+                            const wMeta = await Gitee.getMetaAtBase(batchBase, wp);
+                            const wCloudAtBase = wMeta.exists ? await Gitee.readTextAtBase(batchBase, wp, wMeta) : null;
+                            const rememberSha = __csGetWorldBaselineSha(charName, '__single__', worldName, wp, true);
+                            let dec = decideWorldUpload(wReadBatch.text, wCloudAtBase, rememberSha);
+                            if (dec.action === 'upload' && wCloudAtBase) {
+                                const heldSha = __csGetWorldConflictHold(charName, '__single__', worldName);
+                                if (heldSha) {
+                                    const localWSha = await gitBlobSha(new TextEncoder().encode(String(wReadBatch.text)));
+                                    if (heldSha === '__conflict_hold__' || localWSha === heldSha) {
+                                        dec = { action: 'skipCloudEdited' };
+                                    }
+                                }
+                            }
+                            if (dec.action === 'upload') {
+                                try {
+                                    const batchRes = await Gitee.commitBatch({
+                                        baseSnapshot: batchBase,
+                                        message: `sync character + world ${charName}`,
+                                        files: [
+                                            { path: cardPath, kind: 'base64', content: cardB64 },
+                                            { path: wp, kind: 'text', content: wReadBatch.text },
+                                        ],
+                                        preconditions: [
+                                            { path: `${base}/cards.json`, expectedSha: null },
+                                            { path: `${cardPath}.manifest.json`, expectedSha: null },
+                                            { path: cardPath, expectedSha: wantSingleSha },
+                                            { path: wp, expectedSha: wMeta.exists ? wMeta.sha : null },
+                                        ],
+                                    });
+                                    if (batchRes && batchRes.applied) {
+                                        // Rule 7: Update local baselines ONLY after confirmed applied: true.
+                                        settings.lastCloudSha[cardPath] = localCardSha;
+                                        const confirmedWorldSha = (batchRes.fileShas && batchRes.fileShas[wp])
+                                            || await gitBlobSha(new TextEncoder().encode(String(wReadBatch.text)));
+                                        if (confirmedWorldSha) {
+                                            settings.lastCloudSha[wp] = confirmedWorldSha;
+                                            __csSetWorldBaselineSha(charName, '__single__', worldName, confirmedWorldSha);
+                                        }
+                                        setDetail('uploaded', 'uploaded', '');
+                                        saveSettingsDebounced();
+                                        return true;
+                                    }
+                                } catch (cwBatchErr) {
+                                    if (cwBatchErr && (cwBatchErr.code === 'BATCH_EMPTY_REPO' || cwBatchErr.code === 'BATCH_DISABLED' || cwBatchErr.code === 'BATCH_LIMIT_EXCEEDED')) {
+                                        // Fall through seamlessly to Stage 2 single-file path.
+                                    } else if (isBatchAmbiguousError(cwBatchErr)) {
+                                        throw cwBatchErr;
+                                    } else if (isBatchFallbackableError(cwBatchErr)) {
+                                        await assertStillSingleCard('post_batch_conflict');
+                                        throw new SyncError('角色卡或世界书在原子提交期间已被另一端更新，本次上传已取消，请重试', {
+                                            category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: cardPath, cause: cwBatchErr,
+                                        });
+                                    } else {
+                                        throw cwBatchErr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if (hasLegacyManifest || !cloudCardSha || cloudCardSha !== localCardSha) {
-                await __cardPutSmart(base, cardB64); // 智能写卡: 小卡单文件(自动清旧分块清单) / 大卡分块
-                settings.lastCloudSha[cardPath] = localCardSha;
+
+            let cardAction = 'skipped';
+            if (singleCheck.complete) {
+                // 快速跳过前复核角色身份未被另一端并发升级为多卡模式，绝不用失效单卡身份继续上传世界书或聊天！
+                await assertStillSingleCard('pre_skip');
             } else {
-                settings.lastCloudSha[cardPath] = cloudCardSha; // 卡没变 → 不上传
+                // deferOldCleanup: true 确保在清理旧分块/旧单文件之前先完成提交后多卡归属复核：
+                // 若最后提交窗口内另一端已建立 cards.json 或复核读取失败，立即停止旧块清理、禁止盲回滚、禁止续写世界书！
+                const putRes = await __cardPutSmart(base, cardB64, {
+                    charName,
+                    singleCardMode: true,
+                    expectedSnapshot: {
+                        singleSha: singleCheck.singleSha,
+                        manifestSha: singleCheck.manifestSha,
+                    },
+                    deferOldCleanup: true,
+                    verifyBeforeCommit: async () => { await assertStillSingleCard('pre_commit'); },
+                });
+                await assertStillSingleCard('post_commit');
+                if (putRes && typeof putRes.finalizeCleanup === 'function') {
+                    await putRes.finalizeCleanup();
+                }
+                cardAction = 'uploaded';
             }
-            if (worldName) await __uploadWorldFor(charName, worldName, `${base}/world.json`, null);
+            settings.lastCloudSha[cardPath] = localCardSha;
+            let worldAction = 'none';
+            let worldReason = '';
+            if (worldName) {
+                const wRes = await __uploadWorldFor(charName, worldName, `${base}/world.json`, null, { quiet });
+                worldAction = (wRes && wRes.action) || 'uploaded';
+                worldReason = (wRes && wRes.reason) || '';
+            }
+            setDetail(cardAction, worldAction, worldReason);
             saveSettingsDebounced();
             return true;
         }
@@ -1623,21 +3389,391 @@ export function createCharChatAdapter(deps) {
         let idx = idx0;
         // 老数据兜底（关键）：仅在云端从未建过 cards.json（!idx0）且只有旧版本 character.png 时才物化老卡！
         // 若已存在版本化空索引（idx0 !== null 且 cards: []），任何残留镜像均不得复活已删旧卡！
-        const entries0 = await Gitee.listEntries(base);
+        const entries0 = await Gitee.listEntries(base, { fresh: true });
         const hasLegacyFile = entries0.some((e) => e && e.type === 'file' && (e.name === 'character.png' || e.name === 'character.png.manifest.json'));
+        const multiStoreAsSingle = __shouldStoreCardSingle(cardB64, false);
+        let origLegacySnap = null;
+        if (!idx0) {
+            // 共同迁移源前置保护：在任何 legacyMaterialize 物化副本、创建 cards.json 或配对标记之前，
+            // 按源路径 character.png.manifest.json 实时校验并锁定原单文件/清单快照；遇预存旧版 v1 或未知 v>2 立即 0 PUT / 0 DELETE 拒绝！
+            const legacyManRaw0 = await Gitee.getText(`${base}/character.png.manifest.json`);
+            if (legacyManRaw0 && legacyManRaw0.content) {
+                __assertNotBlockedLegacyV1Manifest(legacyManRaw0.content, `${base}/character.png.manifest.json`, { storeAsSingle: multiStoreAsSingle });
+            }
+            const legacySingleEnt0 = entries0.find((e) => e && e.type === 'file' && e.name === 'character.png') || null;
+            const legacyManEnt0 = entries0.find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json') || null;
+            origLegacySnap = {
+                singleSha: (legacySingleEnt0 && legacySingleEnt0.sha) || null,
+                manifestSha: (legacyManRaw0 && legacyManRaw0.sha) || (legacyManEnt0 && legacyManEnt0.sha) || null,
+            };
+        }
         if (!idx0 && hasLegacyFile && !(idx && Array.isArray(idx.cards) && idx.cards.some((c) => c.mirror))) {
-            if (!idx) idx = { v: 1, primary: '', cards: [], chatOwners: {} };
-            const legacy = await __legacyMaterialize(charName, idx, cardB64, localCardSha, entries0);
-            if (legacy) {
-                if (!idx.primary) idx.primary = legacy.id;
-                idx = await __mutateCardsIndex(charName, (fresh) => {
-                    const baseIdx = fresh || { v: 1, primary: '', cards: [], chatOwners: {} };
-                    if (!baseIdx.cards.some((c) => c.mirror)) {
-                        baseIdx.cards.push({ ...legacy });
-                        if (!baseIdx.primary) baseIdx.primary = legacy.id;
+            const verifyLegacySourceStable = async () => {
+                const curEnts = await Gitee.listEntries(base, { fresh: true });
+                const curSingle = curEnts.find((e) => e && e.type === 'file' && e.name === 'character.png') || null;
+                const curMan = await Gitee.getText(`${base}/character.png.manifest.json`);
+                if (curMan && curMan.content) {
+                    __assertNotBlockedLegacyV1Manifest(curMan.content, `${base}/character.png.manifest.json`, { storeAsSingle: multiStoreAsSingle });
+                }
+                const curSingleSha = (curSingle && curSingle.sha) || null;
+                const curManSha = (curMan && curMan.sha) || null;
+                if (!origLegacySnap || curSingleSha !== origLegacySnap.singleSha || curManSha !== origLegacySnap.manifestSha) {
+                    throw new SyncError('旧版源角色卡在首次多卡建档期间已被另一端更新，已停止旧卡迁移以保护新版', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: `${base}/character.png`,
+                    });
+                }
+            };
+            const verifyMaterializedCopyIntact = async (copyFullPath, expSha, expMode, expPrefix) => {
+                const curCopyMan = await Gitee.getText(`${copyFullPath}.manifest.json`);
+                const curCopySingle = await csCfShaOnly(copyFullPath, () => Gitee.getBase64(copyFullPath));
+                if (expMode === 'chunked') {
+                    if (!curCopyMan || !curCopyMan.content || curCopySingle) {
+                        throw new SyncError('首次建档临时分块副本在提交期间已被另一端更改，已停止继续发布以保护对方版本', {
+                            category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: copyFullPath,
+                        });
                     }
-                    return baseIdx;
+                    const pCopy = __parseCardManifestStrict(curCopyMan.content);
+                    if (!pCopy || pCopy.v !== 2 || String(pCopy.sha || '').toLowerCase() !== String(expSha || '').toLowerCase()
+                        || (expPrefix && pCopy.partPrefix !== expPrefix)) {
+                        throw new SyncError('首次建档临时分块副本摘要或代次已被另一端替换，已停止继续发布以保护对方版本', {
+                            category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: copyFullPath,
+                        });
+                    }
+                    return;
+                }
+                if (curCopyMan || !curCopySingle || !curCopySingle.sha) {
+                    throw new SyncError('首次建档临时副本在提交期间已被另一端更改，已停止继续发布以保护对方版本', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: copyFullPath,
+                    });
+                }
+                let okSha = Boolean(String(curCopySingle.sha).toLowerCase() === String(expSha || '').toLowerCase());
+                if (!okSha && curCopySingle.b64) {
+                    try { okSha = String(await __cardShaOfB64(curCopySingle.b64)).toLowerCase() === String(expSha || '').toLowerCase(); }
+                    catch { okSha = false; }
+                }
+                if (!okSha) {
+                    throw new SyncError('首次建档临时副本内容已被另一端替换，已停止继续发布以保护对方版本', {
+                        category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: copyFullPath,
+                    });
+                }
+            };
+            if (!idx) idx = { v: 1, primary: '', cards: [], chatOwners: {} };
+            const matCardId = __cardIdGen();
+            const matVer = `cv-mat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            const matStagedRelFile = `cards/${matCardId}.${matVer}.png`;
+            const matTaskKey = `${charName}#${matCardId}#${matVer}`;
+            let matCopyStaged = false;
+            let matBaseRec = {
+                backendSig: __csCardBackendSig(),
+                charName,
+                cardId: matCardId,
+                avatarStem: stem,
+                ver: matVer,
+                file: matStagedRelFile,
+                sha: '',
+                expectedMode: '',
+                partPrefix: '',
+                partChunks: 0,
+                partShas: null,
+                manifestSha: '',
+                manifestCommitId: '',
+                manifestDeleteAttempted: false,
+                manifestDeleted: false,
+                hadOrigin: false,
+                prevCreateFenceEpoch: Number((idx0 && idx0.createFenceEpoch) || 0),
+                isPrimary: true,
+                isLegacyMaterialize: true,
+                origSingleSha: (origLegacySnap && origLegacySnap.singleSha) || '',
+                origManifestSha: (origLegacySnap && origLegacySnap.manifestSha) || '',
+            };
+            const persistCleanupPrefixBeforeDelete = async (parsedMan, curMan) => {
+                const pfx = String((parsedMan && parsedMan.partPrefix) || matBaseRec.partPrefix || '').trim();
+                const chks = Number((parsedMan && parsedMan.chunks) || matBaseRec.partChunks || 0) || 0;
+                const mSha = String((curMan && curMan.sha) || matBaseRec.manifestSha || '');
+                const mCid = String((curMan && curMan.lastCommitId) || matBaseRec.manifestCommitId || '');
+                if (!pfx) return;
+                matBaseRec = {
+                    ...matBaseRec,
+                    partPrefix: pfx,
+                    partChunks: chks,
+                    manifestSha: mSha,
+                    manifestCommitId: mCid,
+                    manifestDeleteAttempted: true,
+                };
+                await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'cleanup_staged' }, {
+                    strict: true, label: '删除临时分块清单前持久化唯一前缀与清单版本以支持断网续清',
                 });
+            };
+            const markMatManifestDeleted = async () => {
+                matBaseRec = { ...matBaseRec, manifestDeleteAttempted: true, manifestDeleted: true };
+                await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'cleanup_staged', manifestDeleteAttempted: true, manifestDeleted: true }, {
+                    strict: false, label: '标记首次建档临时清单已删除',
+                });
+            };
+            let legacy = null;
+            try {
+                legacy = await __legacyMaterialize(charName, idx, cardB64, localCardSha, entries0, {
+                    preallocatedId: matCardId,
+                    stagedRelFile: matStagedRelFile,
+                    onBeforeWrite: async (plannedEntry) => {
+                        const expMode = plannedEntry && plannedEntry.cleanB64
+                            ? (__shouldStoreCardSingle(plannedEntry.cleanB64, false) ? 'single' : 'chunked')
+                            : '';
+                        matBaseRec = {
+                            ...matBaseRec,
+                            file: plannedEntry.file || matBaseRec.file,
+                            sha: plannedEntry.sha || '',
+                            expectedMode: expMode,
+                        };
+                        // 临时副本写入前先可靠落盘 copy_staging 恢复记录（绑定独占代次路径、期望 sha 与形态，防 copyLost 丢回执遗留无主文件！）
+                        await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'copy_staging' }, {
+                            strict: true, label: '保存首次多卡建档临时副本恢复记录',
+                        });
+                        matCopyStaged = true;
+                    },
+                    onBeforePartsUpload: async (pinInfo) => {
+                        matBaseRec = {
+                            ...matBaseRec,
+                            expectedMode: 'chunked',
+                            partPrefix: String((pinInfo && pinInfo.partPrefix) || matBaseRec.partPrefix || ''),
+                            partChunks: Number((pinInfo && pinInfo.chunks) || matBaseRec.partChunks || 0) || 0,
+                            partShas: (pinInfo && pinInfo.partShas && typeof pinInfo.partShas === 'object') ? { ...pinInfo.partShas } : matBaseRec.partShas,
+                        };
+                        await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'copy_staging' }, {
+                            strict: true, label: '上传首个分块前持久化唯一前缀与全部分块内容版本',
+                        });
+                    },
+                    onBeforeManifestCommit: async (pinInfo) => {
+                        const nextPfx = String((pinInfo && pinInfo.partPrefix) || matBaseRec.partPrefix || '');
+                        const nextChunks = Number((pinInfo && pinInfo.chunks) || matBaseRec.partChunks || 0) || 0;
+                        const nextShas = (pinInfo && pinInfo.partShas && typeof pinInfo.partShas === 'object') ? { ...pinInfo.partShas } : matBaseRec.partShas;
+                        const alreadyPinned = Boolean(
+                            matBaseRec.partPrefix === nextPfx
+                            && matBaseRec.partChunks === nextChunks
+                            && matBaseRec.partShas
+                            && nextShas
+                            && Object.keys(matBaseRec.partShas).length === Object.keys(nextShas).length
+                            && Object.keys(nextShas).every((k) => Object.prototype.hasOwnProperty.call(matBaseRec.partShas, k) && String(matBaseRec.partShas[k] || '') === String(nextShas[k] || ''))
+                        );
+                        matBaseRec = {
+                            ...matBaseRec,
+                            expectedMode: 'chunked',
+                            partPrefix: nextPfx,
+                            partChunks: nextChunks,
+                            partShas: nextShas,
+                        };
+                        if (!alreadyPinned) {
+                            await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'copy_staging' }, {
+                                strict: true, label: '提交临时分块清单前持久化原分块版本归属记录',
+                            });
+                        }
+                    },
+                    onAfterWrite: async (writtenEntry, putRes) => {
+                        matBaseRec = {
+                            ...matBaseRec,
+                            file: (writtenEntry && writtenEntry.file) || matBaseRec.file,
+                            sha: (writtenEntry && writtenEntry.sha) || matBaseRec.sha,
+                            expectedMode: (putRes && putRes.mode) || matBaseRec.expectedMode,
+                            partPrefix: String((putRes && putRes.partPrefix) || matBaseRec.partPrefix || ''),
+                            partChunks: Number((putRes && putRes.chunks) || matBaseRec.partChunks || 0) || 0,
+                            partShas: (putRes && putRes.partShas && typeof putRes.partShas === 'object') ? { ...putRes.partShas } : matBaseRec.partShas,
+                            manifestSha: String((putRes && putRes.manifestSha) || ''),
+                            manifestCommitId: String((putRes && putRes.manifestCommitId) || ''),
+                        };
+                    },
+                });
+            } catch (matCopyErr) {
+                if (matCopyStaged) {
+                    // 明确创建冲突（422/409）：本次从未成功创建该路径 ⇒ 严禁删除对方抢先创建的文件，直接清本机待办并抛出！
+                    if (__isCardConflictErr(matCopyErr)) {
+                        await __csClearCardPendingOp(matTaskKey, matVer);
+                        throw matCopyErr;
+                    }
+                    // 结果不明（503 丢回执等）：仅当实时核实未被索引引用、且内容摘要与形态确属本次写入时才按验证版本条件回收；
+                    // 若已被他端替换（foreign_preserved）则 0 删除清待办；读错/删错则保留 copy_staging 待办供重载恢复！
+                    let canClearCopyPending = false;
+                    try {
+                        const liveIdxAfterCopyErr = await __cardsLoad(charName, true, { strict: true });
+                        const liveCardsAfterCopyErr = (liveIdxAfterCopyErr && Array.isArray(liveIdxAfterCopyErr.cards)) ? liveIdxAfterCopyErr.cards : [];
+                        const isRefNow = liveCardsAfterCopyErr.some((c) => c && c.file === matBaseRec.file);
+                        if (!isRefNow) {
+                            const cleanCopyRes = await __cleanupVerifiedUnreferencedStagedCopy(`${base}/${matBaseRec.file}`, {
+                                expectedSha: matBaseRec.sha,
+                                expectedMode: matBaseRec.expectedMode,
+                                partPrefix: matBaseRec.partPrefix,
+                                partChunks: matBaseRec.partChunks,
+                                partShas: matBaseRec.partShas,
+                                expectedManifestSha: matBaseRec.manifestSha,
+                                expectedManifestCommitId: matBaseRec.manifestCommitId,
+                                manifestDeleteAttempted: matBaseRec.manifestDeleteAttempted,
+                                manifestDeleted: matBaseRec.manifestDeleted,
+                                onBeforeManifestDelete: persistCleanupPrefixBeforeDelete,
+                                onAfterManifestDelete: markMatManifestDeleted,
+                            });
+                            canClearCopyPending = Boolean(cleanCopyRes && cleanCopyRes.ok);
+                        }
+                    } catch {
+                        canClearCopyPending = false;
+                    }
+                    if (canClearCopyPending) {
+                        await __csClearCardPendingOp(matTaskKey, matVer);
+                    } else {
+                        // 发布方已确定中止本次建档（不会继续提交 cards.json）：转为 cleanup_staged 留给单窗重载续清，避免无竞争时新建 cards.json！
+                        await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'cleanup_staged' }, {
+                            strict: false, label: '记录首次建档异常中止待清理任务',
+                        }).catch(() => {});
+                        if (matCopyErr && typeof matCopyErr === 'object') {
+                            matCopyErr.csPendingRecovery = true;
+                        }
+                    }
+                }
+                throw matCopyErr;
+            }
+            if (legacy) {
+                legacy.ver = matVer;
+                matBaseRec = { ...matBaseRec, file: legacy.file, sha: legacy.sha || matBaseRec.sha };
+                const matFullCopyPath = `${base}/${legacy.file}`;
+                // 提交首次 cards.json 前同时复核「旧源快照未变」与「本次临时副本归属未变」（拦截 multiAfterRead、copyOK、partClean/Fail/Some）：
+                // 发现变更则立即停止建索引并仅清理经内容核实确属本次的临时副本（分块删清单前先持久化唯一前缀与清单版本，删错必留 cleanup_staged 待办！）
+                try {
+                    await verifyLegacySourceStable();
+                    await verifyMaterializedCopyIntact(matFullCopyPath, matBaseRec.sha, matBaseRec.expectedMode, matBaseRec.partPrefix);
+                } catch (preMatErr) {
+                    const cleanPreRes = await __cleanupVerifiedUnreferencedStagedCopy(matFullCopyPath, {
+                        expectedSha: matBaseRec.sha,
+                        expectedMode: matBaseRec.expectedMode,
+                        partPrefix: matBaseRec.partPrefix,
+                        partChunks: matBaseRec.partChunks,
+                        partShas: matBaseRec.partShas,
+                        expectedManifestSha: matBaseRec.manifestSha,
+                        expectedManifestCommitId: matBaseRec.manifestCommitId,
+                        manifestDeleteAttempted: matBaseRec.manifestDeleteAttempted,
+                        manifestDeleted: matBaseRec.manifestDeleted,
+                        onBeforeManifestDelete: persistCleanupPrefixBeforeDelete,
+                        onAfterManifestDelete: markMatManifestDeleted,
+                    }).catch(() => ({ ok: false }));
+                    if (cleanPreRes && cleanPreRes.ok) {
+                        await __csClearCardPendingOp(matTaskKey, matVer);
+                    } else {
+                        const savePfx = String((cleanPreRes && cleanPreRes.partPrefix) || matBaseRec.partPrefix || '');
+                        const saveChks = Number((cleanPreRes && cleanPreRes.partChunks) || matBaseRec.partChunks || 0) || 0;
+                        await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'cleanup_staged', partPrefix: savePfx, partChunks: saveChks }, {
+                            strict: false, label: '记录未建档临时副本清理任务',
+                        }).catch(() => {});
+                        if (preMatErr && typeof preMatErr === 'object') preMatErr.csPendingRecovery = true;
+                    }
+                    throw preMatErr;
+                }
+                // 将首次建档纳入正式发布与跨重载恢复生命周期：先可靠落盘 index_committing 待办，再提交 cards.json！
+                try {
+                    await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'index_committing' }, {
+                        strict: true, label: '保存首次多卡建档恢复记录',
+                    });
+                } catch (saveMatErr) {
+                    const cleanSaveRes = await __cleanupVerifiedUnreferencedStagedCopy(matFullCopyPath, {
+                        expectedSha: matBaseRec.sha,
+                        expectedMode: matBaseRec.expectedMode,
+                        partPrefix: matBaseRec.partPrefix,
+                        partChunks: matBaseRec.partChunks,
+                        partShas: matBaseRec.partShas,
+                        expectedManifestSha: matBaseRec.manifestSha,
+                        expectedManifestCommitId: matBaseRec.manifestCommitId,
+                        manifestDeleteAttempted: matBaseRec.manifestDeleteAttempted,
+                        manifestDeleted: matBaseRec.manifestDeleted,
+                        onBeforeManifestDelete: persistCleanupPrefixBeforeDelete,
+                        onAfterManifestDelete: markMatManifestDeleted,
+                    }).catch(() => ({ ok: false }));
+                    if (cleanSaveRes && cleanSaveRes.ok) await __csClearCardPendingOp(matTaskKey, matVer);
+                    throw saveMatErr;
+                }
+                if (!idx.primary) idx.primary = legacy.id;
+                let matAlreadyWinnerIdx = null;
+                try {
+                    idx = await __mutateCardsIndex(charName, (fresh) => {
+                        const baseIdx = fresh || { v: 1, primary: '', cards: [], chatOwners: {} };
+                        const eligNow = __csEvalCardTaskEligibility(baseIdx, matBaseRec);
+                        if (eligNow === 'winner') {
+                            matAlreadyWinnerIdx = baseIdx;
+                            return null;
+                        }
+                        if (eligNow !== 'eligible_create') {
+                            const curCreateEp = Number((baseIdx && baseIdx.createFenceEpoch) || 0);
+                            if (curCreateEp !== (Number(matBaseRec.prevCreateFenceEpoch) || 0)) {
+                                throw new SyncError(`首次多卡建档「${charName}」已被并发恢复作废（跨作废代数），已停止发布引用已回收副本`, {
+                                    category: 'conflict', code: 'CARD_OP_FENCED', status: 409, path: `${base}/cards.json`,
+                                });
+                            }
+                            return null;
+                        }
+                        if (!baseIdx.cards.some((c) => c.mirror)) {
+                            baseIdx.cards.push({ ...legacy });
+                            if (!baseIdx.primary) baseIdx.primary = legacy.id;
+                            return baseIdx;
+                        }
+                        return null;
+                    });
+                    if (!idx && matAlreadyWinnerIdx) idx = matAlreadyWinnerIdx;
+                } catch (matIdxErr) {
+                    if (matIdxErr && matIdxErr.code === 'CARD_OP_FENCED') {
+                        throw matIdxErr;
+                    }
+                    if (matIdxErr && typeof matIdxErr === 'object') matIdxErr.csPendingRecovery = true;
+                    throw matIdxErr;
+                }
+                const landedLegacy = Boolean(idx && Array.isArray(idx.cards) && idx.cards.some((c) => c && c.id === legacy.id && c.ver === matVer));
+                if (!landedLegacy) {
+                    const cleanDupRes = await __cleanupVerifiedUnreferencedStagedCopy(matFullCopyPath, {
+                        expectedSha: matBaseRec.sha,
+                        expectedMode: matBaseRec.expectedMode,
+                        partPrefix: matBaseRec.partPrefix,
+                        partChunks: matBaseRec.partChunks,
+                        partShas: matBaseRec.partShas,
+                        expectedManifestSha: matBaseRec.manifestSha,
+                        expectedManifestCommitId: matBaseRec.manifestCommitId,
+                        manifestDeleteAttempted: matBaseRec.manifestDeleteAttempted,
+                        manifestDeleted: matBaseRec.manifestDeleted,
+                        onBeforeManifestDelete: persistCleanupPrefixBeforeDelete,
+                        onAfterManifestDelete: markMatManifestDeleted,
+                    }).catch(() => ({ ok: false }));
+                    if (cleanDupRes && cleanDupRes.ok) await __csClearCardPendingOp(matTaskKey, matVer);
+                    else {
+                        const savePfx = String((cleanDupRes && cleanDupRes.partPrefix) || matBaseRec.partPrefix || '');
+                        const saveChks = Number((cleanDupRes && cleanDupRes.partChunks) || matBaseRec.partChunks || 0) || 0;
+                        await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'cleanup_staged', partPrefix: savePfx, partChunks: saveChks }, {
+                            strict: false, label: '记录未入索引临时副本清理任务',
+                        }).catch(() => {});
+                    }
+                } else {
+                    // 首次建档索引已生效（cards.json rev=1 已发布）：写后同时复核「旧源路径」与「建档副本」是否在提交瞬间突变（拦截 multiBeforeIndex / multiAfterIndex / copyLate）！
+                    try {
+                        await verifyLegacySourceStable();
+                        await verifyMaterializedCopyIntact(matFullCopyPath, matBaseRec.sha, matBaseRec.expectedMode, matBaseRec.partPrefix);
+                    } catch (postMatErr) {
+                        await __csSetCardPendingOp(matTaskKey, { ...matBaseRec, stage: 'legacy_materialize_conflict' }, {
+                            strict: false, label: '记录首次多卡建档后源路径冲突待办',
+                        }).catch(() => {});
+                        recordDiag('warn', 'card.legacyMatConflict', '首次多卡索引已建立，但旧源路径在提交期间发生并发变更，已保留双份内容与恢复待办', {
+                            code: String((postMatErr && postMatErr.code) || 'CARD_LEGACY_MATERIALIZE_CONFLICT'),
+                        });
+                        const isBlockedV1 = Boolean(postMatErr && postMatErr.code === 'CARD_LEGACY_V1_MIGRATION_BLOCKED');
+                        const wrapped = new SyncError(
+                            isBlockedV1
+                                ? '首次多卡索引已建立，但旧版兼容路径在提交期间已变为旧版（0.13.68 及更早）固定分块格式；为防止误覆盖或删卡已保留双份内容与恢复待办，请待所有设备升级后再核对同步'
+                                : '首次多卡索引已建立，但旧版源路径在提交期间已被另一端更新；为防止误覆盖或删卡已保留双份内容与恢复待办，请核对两份内容后再同步',
+                            {
+                                category: isBlockedV1 ? 'validation' : 'conflict',
+                                code: (postMatErr && postMatErr.code) || 'CARD_LEGACY_MATERIALIZE_CONFLICT',
+                                path: `${base}/character.png`,
+                                cause: postMatErr,
+                            },
+                        );
+                        wrapped.csCardPublished = true;
+                        wrapped.csPendingRecovery = true;
+                        try { toastr.warning(`⚠️ ${wrapped.message}`); } catch { }
+                        throw wrapped;
+                    }
+                    await __csClearCardPendingOp(matTaskKey, matVer);
+                }
             }
         }
         const res = await __resolveCard(charName, avatar, localCardSha, idx);
@@ -1686,6 +3822,7 @@ export function createCharChatAdapter(deps) {
         if (!entry) {
             // 仅在云端无 cards.json（!idx0）时才把老路径 character.png 物化成第一条；版本化空索引下严禁凭残留镜像复活旧卡！
             if (!idx0 && !idx.cards.length && hasLegacyFile) {
+                await __assertPathNotBlockedLegacyV1(base, { storeAsSingle: multiStoreAsSingle });
                 const legacy = await __legacyMaterialize(charName, idx, cardB64, localCardSha, entries0);
                 if (legacy) entry = legacy;
             }
@@ -1731,31 +3868,332 @@ export function createCharChatAdapter(deps) {
         }
         const mirrorSingleEnt = entries.find((e) => e && e.type === 'file' && e.name === 'character.png');
         const mirrorManEnt = entries.find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
-        const origMirrorSnap = {
+        let origMirrorSnap = {
             singleSha: (mirrorSingleEnt && mirrorSingleEnt.sha) || null,
             manifestSha: (mirrorManEnt && mirrorManEnt.sha) || null,
         };
-        // 无界代际镜像 ABA 防护（彻底替代有限历史数组 retiredMirrorShas/retiredBareShas）：
-        // - 只要目录经历过主卡删除（idx.mirrorEpoch > 0）、当前处于删卡租约（activeDeleteLease）、或观测到裸镜像滞后于当前权威卡（mirrorWasLagging）：
-        //   一律升级兼容镜像为独立版本化 v2 清单（每次自带唯一 partPrefix）并移走裸单文件，令任意轮数前的滞留裸写方必然 409 止步！
-        const mirrorWasLagging = Boolean(
-            primary && origEntrySnapshot && origEntrySnapshot.ver && origEntrySnapshot.sha
+        // 无界代际镜像 ABA 防护（单调只增不减：任何旧缓存均不得降低已触发的版本化保护）：
+        // - 只要目录经历过主卡删除（idx.mirrorEpoch > 0）、当前处于删卡租约（activeDeleteLease）、历史退役裸摘要命中、
+        //   或新鲜镜像状态观测到裸镜像滞后于当前权威卡（mirrorWasLagging）：
+        //   一律升级兼容镜像为独立版本化 v2 清单（每次自带唯一 partPrefix）并移走裸单文件，令任意轮数前的滞留裸写/删除方必然 409 止步！
+        let mirrorWasLagging = Boolean(
+            primary && origEntrySnapshot && origEntrySnapshot.ver && !origEntrySnapshot.legacy
+            && !String(origEntrySnapshot.ver).startsWith('cv-mat-') && origEntrySnapshot.sha
             && !origMirrorSnap.manifestSha && origMirrorSnap.singleSha
             && /^[0-9a-f]{40}$/i.test(String(origMirrorSnap.singleSha))
-            && origMirrorSnap.singleSha !== origEntrySnapshot.sha
+            && String(origMirrorSnap.singleSha).toLowerCase() !== String(origEntrySnapshot.sha).toLowerCase()
         );
-        const mirrorEpochActive = Boolean(primary && Number((idx && idx.mirrorEpoch) || 0) > 0);
-        const forceVersionedMirror = Boolean(forceVersionedMirrorBase || mirrorWasLagging || mirrorEpochActive);
+        let forceVersionedMirror = __computeForceVersionedMirror({
+            primary,
+            idx,
+            entry: origEntrySnapshot,
+            mirrorSnap: origMirrorSnap,
+            localCardSha,
+            prevForce: forceVersionedMirrorBase,
+        });
+
+        // ── 卡级模式共同入口：在任何暂存/改写/跳过前核验旧权威对象与将触碰的主卡镜像是否存在未来未知版本（v > 2）、受保护旧版 v1 或未决首次建档冲突 ──
+        // 无论普通重试还是批量上传、内容是否修改，凡命中未解决冲突均 0 PUT / 0 DELETE / 索引 rev 不推进、保留双份内容与待办！
+        const assertMultiTargetsSupportedFormat = async () => {
+            if (origFilePath) {
+                const origAuthMan = await Gitee.getText(`${origFilePath}.manifest.json`);
+                if (origAuthMan && origAuthMan.content) {
+                    __assertNotBlockedLegacyV1Manifest(origAuthMan.content, `${origFilePath}.manifest.json`, {
+                        storeAsSingle: multiStoreAsSingle,
+                    });
+                }
+            }
+            if (primary) {
+                const curMirMan = await Gitee.getText(`${base}/character.png.manifest.json`);
+                if (curMirMan && curMirMan.content) {
+                    __assertNotBlockedLegacyV1Manifest(curMirMan.content, `${base}/character.png.manifest.json`, {
+                        storeAsSingle: __shouldStoreCardSingle(cardB64, forceVersionedMirror),
+                    });
+                }
+                // P0（跨设备无本机待办也生效）：以云端实时索引中仍在位的首次建档主卡（legacy === true 且未正式换代）
+                // 与实际兼容路径 character.png 的内容摘要为准复核分叉，叠加本机未决首次建档待办双重保护！
+                // 无论原设备还是无待办的新设备、普通上传还是批量上传，凡仍分叉均 0 写入拦停，保留双份内容与可识别冲突。
+                const curSigNow = __csCardBackendSig();
+                const matPendingEntries = (entry && entry.id)
+                    ? __csAllPendingCardEntries()
+                        .filter(([, rec]) => (
+                            rec.isLegacyMaterialize === true
+                            && rec.charName === charName
+                            && rec.cardId === entry.id
+                            && (!rec.backendSig || rec.backendSig === curSigNow)
+                            && rec.stage !== 'cleanup_staged'
+                            && rec.stage !== 'copy_staging'
+                        ))
+                        .map(([pKey, pRec]) => [pKey, pRec])
+                    : [];
+                const maybeCloudLegacyPrimary = Boolean(
+                    entry && entry.id
+                    && origEntrySnapshot
+                    && origEntrySnapshot.legacy === true
+                    && (!origEntrySnapshot.ver || String(origEntrySnapshot.ver).startsWith('cv-mat-'))
+                );
+                if (matPendingEntries.length || maybeCloudLegacyPrimary) {
+                    const liveIdxForMat = await __cardsLoad(charName, true, { strict: true });
+                    const livePrimaryEnt = (liveIdxForMat && liveIdxForMat.primary === entry.id && Array.isArray(liveIdxForMat.cards))
+                        ? (liveIdxForMat.cards.find((c) => c && c.id === entry.id) || null)
+                        : null;
+                    const cloudStillFirstMat = Boolean(
+                        livePrimaryEnt
+                        && livePrimaryEnt.legacy === true
+                        && (!livePrimaryEnt.ver || String(livePrimaryEnt.ver).startsWith('cv-mat-'))
+                    );
+                    if (cloudStillFirstMat && livePrimaryEnt.sha) {
+                        const liveMirManNow = await Gitee.getText(`${base}/character.png.manifest.json`);
+                        if (liveMirManNow && liveMirManNow.content) {
+                            __assertNotBlockedLegacyV1Manifest(liveMirManNow.content, `${base}/character.png.manifest.json`, {
+                                storeAsSingle: true,
+                            });
+                        }
+                        const mirMatchesPrimary = await __readCardContentMatchesSha(`${base}/character.png`, livePrimaryEnt.sha);
+                        const primaryCopyPath = livePrimaryEnt.file ? `${base}/${livePrimaryEnt.file}` : '';
+                        const copyMatchesPrimary = primaryCopyPath
+                            ? await __readCardContentMatchesSha(primaryCopyPath, livePrimaryEnt.sha)
+                            : true;
+                        if (!mirMatchesPrimary || !copyMatchesPrimary) {
+                            throw new SyncError(
+                                '角色卡存在未解决的首次多卡建档版本冲突，旧路径或主卡副本内容与建档记录不一致；已阻止覆盖另一端新版并保留双份内容，请核对后再同步',
+                                {
+                                    category: 'conflict',
+                                    code: 'CARD_LEGACY_MATERIALIZE_CONFLICT',
+                                    path: !copyMatchesPrimary ? primaryCopyPath : `${base}/character.png`,
+                                },
+                            );
+                        }
+                    }
+                    for (const [pKey, pRec] of matPendingEntries) {
+                        const eligNow = __csEvalCardTaskEligibility(liveIdxForMat, pRec);
+                        if (eligNow !== 'winner') continue; // 已被真实新代取代 ⇒ 不误阻正常同步
+                        const liveMirManNow = await Gitee.getText(`${base}/character.png.manifest.json`);
+                        if (liveMirManNow && liveMirManNow.content) {
+                            __assertNotBlockedLegacyV1Manifest(liveMirManNow.content, `${base}/character.png.manifest.json`, {
+                                storeAsSingle: true,
+                            });
+                        }
+                        const mirMatchesPending = pRec.sha
+                            ? await __readCardContentMatchesSha(`${base}/character.png`, pRec.sha)
+                            : Boolean(await __readCardAuthoritySha(`${base}/character.png`));
+                        const pendingCopyPath = pRec.file ? `${base}/${pRec.file}` : '';
+                        const copyMatchesPending = (pendingCopyPath && pRec.sha)
+                            ? await __readCardContentMatchesSha(pendingCopyPath, pRec.sha)
+                            : true;
+                        if (!mirMatchesPending || !copyMatchesPending) {
+                            throw new SyncError(
+                                '角色卡存在未解决的首次多卡建档版本冲突，旧路径或主卡副本内容与建档记录不一致；已阻止重试覆盖另一端新版并保留双份内容与待办，请核对后再同步',
+                                {
+                                    category: 'conflict',
+                                    code: 'CARD_LEGACY_MATERIALIZE_CONFLICT',
+                                    path: !copyMatchesPending ? pendingCopyPath : `${base}/character.png`,
+                                },
+                            );
+                        }
+                        // 复核证实双端已恢复一致 ⇒ 安全清除该待办并放行本次正常同步
+                        await __csClearCardPendingOp(pKey, pRec.ver);
+                    }
+                }
+            }
+        };
+        await assertMultiTargetsSupportedFormat();
+
+        // ── 卡级模式三层安全跳过（零 cards.json 版本号推进、零不必要大卡重写；任何异常/损坏/租约/待办/世界书变更均安全回退全量按代发布） ──
+        const multiSkipCandidate = Boolean(
+            isExistingEntry
+            && origEntrySnapshot
+            && origEntrySnapshot.ver
+            && origRelFile
+            && !activeDeleteLease
+            && !pendingCreatesForAvatar.length
+            && !__hasPendingCardOpsFor(charName, entry.id)
+            && origEntrySnapshot.sha === localCardSha
+            && origEntrySnapshot.hint === `${stem}.png`
+            && origEntrySnapshot.name === charName
+            && Boolean(origEntrySnapshot.mirror) === Boolean(primary)
+        );
+        if (multiSkipCandidate) {
+            let worldNeedsPublish = false;
+            let skipWorldAction = 'none';
+            let skipWorldReason = '';
+            if (worldName) {
+                const wRead0 = await __csReadHostWorld(worldName, { syncCache: true });
+                if (wRead0.status !== 'ok') {
+                    const wSkipMsg0 = wRead0.status === 'missing'
+                        ? `世界书「${worldName}」在本机不存在，已跳过上传并保留云端现有版本与原有同步记录`
+                        : `无法确认本机世界书「${worldName}」状态（${wRead0.reason}），已跳过上传并保留云端现有版本与原有同步记录`;
+                    console.warn('[chat-sync] ' + wSkipMsg0);
+                    if (!quiet) { try { toastr.warning(`⚠️ ${wSkipMsg0}`); } catch { } }
+                    skipWorldAction = wRead0.status === 'missing' ? 'missing_local' : 'read_error';
+                    skipWorldReason = wRead0.reason || '';
+                } else if (!origEntrySnapshot.world || origEntrySnapshot.worldName !== worldName) {
+                    worldNeedsPublish = true;
+                } else {
+                    const prevWp0 = `${base}/${origEntrySnapshot.world}`;
+                    const wCloud0 = await Gitee.getText(prevWp0);
+                    if (!wCloud0) {
+                        worldNeedsPublish = true;
+                    } else {
+                        const hadLogical0 = __csHasLogicalWorldBaseline(charName, entry.id, worldName);
+                        const rememberSha0 = __csGetWorldBaselineSha(charName, entry.id, worldName, prevWp0, primary);
+                        let dec0 = decideWorldUpload(wRead0.text, wCloud0, rememberSha0);
+                        if (dec0.action === 'upload') {
+                            const heldSha0 = __csGetWorldConflictHold(charName, entry.id, worldName);
+                            if (heldSha0) {
+                                const localWSha0 = await gitBlobSha(new TextEncoder().encode(String(wRead0.text)));
+                                if (heldSha0 === '__conflict_hold__' || localWSha0 === heldSha0) {
+                                    dec0 = { action: 'skipCloudEdited' };
+                                }
+                            }
+                        }
+                        if (dec0.action === 'upload') {
+                            worldNeedsPublish = true;
+                        } else if (dec0.action === 'skip') {
+                            settings.lastCloudSha[prevWp0] = wCloud0.sha;
+                            __csSetWorldBaselineSha(charName, entry.id, worldName, wCloud0.sha);
+                            skipWorldAction = 'unchanged';
+                        } else {
+                            if (!hadLogical0 && rememberSha0) {
+                                __csSetWorldBaselineSha(charName, entry.id, worldName, rememberSha0);
+                            }
+                            skipWorldAction = 'conflict_skipped';
+                        }
+                    }
+                }
+            }
+            if (!worldNeedsPublish) {
+                const authCheck = await __verifyCardObjectComplete(origFilePath, cardB64, localCardSha, { forceVersioned: false });
+                if (authCheck.complete) {
+                    const verifyStillSameCard = async (code) => {
+                        const freshIdx0 = await __cardsLoad(charName, true, { strict: true });
+                        return __assertMultiCardSnapshotStable(
+                            freshIdx0,
+                            idx,
+                            origEntrySnapshot,
+                            primary,
+                            `${base}/cards.json`,
+                            code,
+                            { forbidDeleting: true },
+                        );
+                    };
+                    if (!primary) {
+                        // 快速跳过前复核权威索引（防止检查期间另一端取得删除租约或更新/切换主卡）
+                        await verifyStillSameCard('CARD_SKIP_STALE_STATE');
+                        settings.lastCloudSha[origFilePath] = localCardSha;
+                        setDetail('skipped', skipWorldAction, skipWorldReason);
+                        saveSettingsDebounced();
+                        return true;
+                    }
+                    const mirrorPath0 = `${base}/character.png`;
+                    const mirrorCheck = await __verifyCardObjectComplete(mirrorPath0, cardB64, localCardSha, { forceVersioned: forceVersionedMirror });
+                    // 以新鲜镜像状态 + 最新权威索引重新单调计算防 ABA 版本化保护（彻底杜绝陈旧目录缓存绕过！）
+                    const freshSnapAfterMir = await verifyStillSameCard(mirrorCheck.complete ? 'CARD_SKIP_STALE_STATE' : 'CARD_MIRROR_SUPERSEDED');
+                    const freshMirrorSnap0 = { singleSha: mirrorCheck.singleSha, manifestSha: mirrorCheck.manifestSha };
+                    const effectiveForceVersioned = __computeForceVersionedMirror({
+                        primary: true,
+                        idx: freshSnapAfterMir.freshIdx,
+                        entry: freshSnapAfterMir.freshEnt,
+                        mirrorSnap: freshMirrorSnap0,
+                        localCardSha,
+                        prevForce: forceVersionedMirror,
+                    });
+                    if (mirrorCheck.complete && (!effectiveForceVersioned || mirrorCheck.mode === 'chunked')) {
+                        settings.lastCloudSha[origFilePath] = localCardSha;
+                        settings.lastCloudSha[mirrorPath0] = localCardSha;
+                        setDetail('skipped', skipWorldAction, skipWorldReason);
+                        saveSettingsDebounced();
+                        return true;
+                    }
+                    // 权威卡体完好，仅主卡兼容镜像缺失/滞后/需版本化保护：单修镜像（零 cards.json rev 推进、零 cards/<id> 写入）
+                    const verifyStillPrimarySameVer = async () => {
+                        await verifyStillSameCard('CARD_MIRROR_SUPERSEDED');
+                    };
+                    await __cardPutSmart(base, cardB64, {
+                        expectedSnapshot: freshMirrorSnap0,
+                        forceVersioned: effectiveForceVersioned,
+                        verifyBeforeCommit: verifyStillPrimarySameVer,
+                    });
+                    const postMirOnly = await __csPostWriteVerifyAndRepairMirror(charName, origEntrySnapshot.id, origEntrySnapshot);
+                    if (!postMirOnly || !postMirOnly.confirmed) {
+                        const vErr0 = new SyncError(
+                            `角色卡「${charName}」兼容镜像补齐后复核未确认：${String((postMirOnly && postMirOnly.error && postMirOnly.error.message) || (postMirOnly && postMirOnly.outcome) || 'unknown')}`,
+                            { category: 'network', code: 'MIRROR_POST_VERIFY_FAILED', path: mirrorPath0 },
+                        );
+                        throw vErr0;
+                    }
+                    settings.lastCloudSha[origFilePath] = localCardSha;
+                    if (postMirOnly.outcome === 'still_winner') settings.lastCloudSha[mirrorPath0] = localCardSha;
+                    setDetail('mirror_repaired', skipWorldAction, skipWorldReason);
+                    saveSettingsDebounced();
+                    return true;
+                }
+            }
+        }
+
+        // 未走快跳路径进入按代发布：用新鲜目录刷新镜像快照并单调合并防 ABA 保护（严禁陈旧缓存解除版本化保护）
+        if (primary && origEntrySnapshot) {
+            const freshBaseEntries = await Gitee.listEntries(base, { fresh: true });
+            const freshMirSingle = (Array.isArray(freshBaseEntries) ? freshBaseEntries : []).find((e) => e && e.type === 'file' && e.name === 'character.png');
+            const freshMirMan = (Array.isArray(freshBaseEntries) ? freshBaseEntries : []).find((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
+            origMirrorSnap = {
+                singleSha: (freshMirSingle && freshMirSingle.sha) || null,
+                manifestSha: (freshMirMan && freshMirMan.sha) || null,
+            };
+            mirrorWasLagging = Boolean(
+                mirrorWasLagging
+                || (
+                    origEntrySnapshot.ver && origEntrySnapshot.sha
+                    && !origMirrorSnap.manifestSha && origMirrorSnap.singleSha
+                    && /^[0-9a-f]{40}$/i.test(String(origMirrorSnap.singleSha))
+                    && String(origMirrorSnap.singleSha).toLowerCase() !== String(origEntrySnapshot.sha).toLowerCase()
+                )
+            );
+            forceVersionedMirror = __computeForceVersionedMirror({
+                primary: true,
+                idx,
+                entry: origEntrySnapshot,
+                mirrorSnap: origMirrorSnap,
+                localCardSha,
+                prevForce: forceVersionedMirror,
+            });
+        }
 
         const newVer = `cv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
         const newRelFile = `cards/${entry.id}.${newVer}.png`;
         const newFilePath = `${base}/${newRelFile}`;
+        let bodyExpectedMode = multiStoreAsSingle ? 'single' : 'chunked';
+        let bodyPartPrefix = '';
+        let bodyPartChunks = 0;
+        let bodyPartShas = null;
+        let bodyManifestSha = '';
+        let bodyManifestCommitId = '';
+        let bodyManifestDeleteAttempted = false;
+        let bodyManifestDeleted = false;
 
         try {
-            await __cardPutSmart(newFilePath, cardB64, {
+            const bodyPutRes = await __cardPutSmart(newFilePath, cardB64, {
                 expectedSnapshot: { singleSha: null, manifestSha: null },
                 deferOldCleanup: true,
+                onBeforePartsUpload: async (pinInfo) => {
+                    bodyExpectedMode = 'chunked';
+                    if (pinInfo && pinInfo.partPrefix) bodyPartPrefix = String(pinInfo.partPrefix);
+                    if (pinInfo && pinInfo.chunks) bodyPartChunks = Number(pinInfo.chunks) || 0;
+                    if (pinInfo && pinInfo.partShas && typeof pinInfo.partShas === 'object') bodyPartShas = { ...pinInfo.partShas };
+                },
+                onBeforeManifestCommit: async (pinInfo) => {
+                    bodyExpectedMode = 'chunked';
+                    if (pinInfo && pinInfo.partPrefix) bodyPartPrefix = String(pinInfo.partPrefix);
+                    if (pinInfo && pinInfo.chunks) bodyPartChunks = Number(pinInfo.chunks) || 0;
+                    if (pinInfo && pinInfo.partShas && typeof pinInfo.partShas === 'object') bodyPartShas = { ...pinInfo.partShas };
+                },
             });
+            if (bodyPutRes && bodyPutRes.mode) bodyExpectedMode = bodyPutRes.mode;
+            if (bodyPutRes && bodyPutRes.partPrefix) bodyPartPrefix = String(bodyPutRes.partPrefix);
+            if (bodyPutRes && bodyPutRes.chunks) bodyPartChunks = Number(bodyPutRes.chunks) || 0;
+            if (bodyPutRes && bodyPutRes.partShas && typeof bodyPutRes.partShas === 'object') bodyPartShas = { ...bodyPutRes.partShas };
+            if (bodyPutRes && bodyPutRes.manifestSha) bodyManifestSha = String(bodyPutRes.manifestSha);
+            if (bodyPutRes && bodyPutRes.manifestCommitId) bodyManifestCommitId = String(bodyPutRes.manifestCommitId);
         } catch (bodyErr) {
             // 独占新代正文写入遇非 409 异常（如 503 丢回执 lost / lostLarge）：
             // 若回读证实该独占对象已以 localCardSha 完整落盘且 cards.json 仍停在 origEntrySnapshot，无缝续行发布；
@@ -1780,24 +4218,71 @@ export function createCharChatAdapter(deps) {
                 bodyAlreadyApplied = false;
             }
             if (!bodyAlreadyApplied) {
-                const cleanedOk = await __cleanupUnreferencedStagedVersion(newFilePath);
-                if (!cleanedOk) {
-                    const orphanKey = `${charName}#${entry.id}#orphan#${newVer}`;
-                    await __csSetCardPendingOp(orphanKey, {
-                        stage: 'cleanup_staged',
-                        backendSig: __csCardBackendSig(),
-                        charName,
-                        cardId: entry.id,
-                        ver: newVer,
-                        file: newRelFile,
-                        sha: localCardSha,
-                        prevFile: origRelFile,
-                        prevVer: (origEntrySnapshot && origEntrySnapshot.ver) || '',
-                        prevSingleSha: null,
-                        prevManifestSha: null,
-                        isPrimary: primary,
-                        forceVersioned: false,
-                    }, { strict: false, label: '记录未提交暂存卡清理待办' }).catch(() => {});
+                if (__isCardConflictErr(bodyErr)) {
+                    throw bodyErr;
+                }
+                const orphanKey = `${charName}#${entry.id}#orphan#${newVer}`;
+                let orphanPrefix = bodyPartPrefix;
+                const orphanRec = {
+                    stage: 'cleanup_staged',
+                    backendSig: __csCardBackendSig(),
+                    charName,
+                    cardId: entry.id,
+                    ver: newVer,
+                    file: newRelFile,
+                    sha: localCardSha,
+                    expectedMode: bodyExpectedMode,
+                    partPrefix: orphanPrefix,
+                    partChunks: bodyPartChunks,
+                    partShas: bodyPartShas,
+                    manifestSha: bodyManifestSha,
+                    manifestCommitId: bodyManifestCommitId,
+                    manifestDeleteAttempted: false,
+                    manifestDeleted: false,
+                    prevFile: origRelFile,
+                    prevVer: (origEntrySnapshot && origEntrySnapshot.ver) || '',
+                    prevSingleSha: null,
+                    prevManifestSha: null,
+                    isPrimary: primary,
+                    forceVersioned: false,
+                };
+                const cleanedOk = await __cleanupUnreferencedStagedVersion(newFilePath, {
+                    expectedSha: localCardSha,
+                    expectedMode: bodyExpectedMode,
+                    partPrefix: orphanPrefix,
+                    partChunks: orphanRec.partChunks,
+                    partShas: orphanRec.partShas,
+                    expectedManifestSha: orphanRec.manifestSha,
+                    expectedManifestCommitId: orphanRec.manifestCommitId,
+                    manifestDeleteAttempted: orphanRec.manifestDeleteAttempted,
+                    manifestDeleted: orphanRec.manifestDeleted,
+                    onBeforeManifestDelete: async (parsedMan, curMan) => {
+                        const pfx = String((parsedMan && parsedMan.partPrefix) || orphanPrefix || '').trim();
+                        if (!pfx) return;
+                        orphanPrefix = pfx;
+                        orphanRec.partPrefix = pfx;
+                        orphanRec.partChunks = Number((parsedMan && parsedMan.chunks) || orphanRec.partChunks || 0) || 0;
+                        orphanRec.manifestSha = String((curMan && curMan.sha) || orphanRec.manifestSha || '');
+                        orphanRec.manifestCommitId = String((curMan && curMan.lastCommitId) || orphanRec.manifestCommitId || '');
+                        orphanRec.manifestDeleteAttempted = true;
+                        await __csSetCardPendingOp(orphanKey, { ...orphanRec }, {
+                            strict: true, label: '删除未提交分块清单前持久化唯一前缀与清单版本以支持断网续清',
+                        });
+                    },
+                    onAfterManifestDelete: async () => {
+                        orphanRec.manifestDeleteAttempted = true;
+                        orphanRec.manifestDeleted = true;
+                        await __csSetCardPendingOp(orphanKey, { ...orphanRec, manifestDeleteAttempted: true, manifestDeleted: true }, {
+                            strict: false, label: '标记未提交分块清单已删除',
+                        });
+                    },
+                });
+                if (cleanedOk) {
+                    await __csClearCardPendingOp(orphanKey, newVer);
+                } else {
+                    await __csSetCardPendingOp(orphanKey, { ...orphanRec, partPrefix: orphanPrefix }, {
+                        strict: false, label: '记录未提交暂存卡清理待办',
+                    }).catch(() => {});
                 }
                 throw bodyErr;
             }
@@ -1807,6 +4292,7 @@ export function createCharChatAdapter(deps) {
         entry.sha = localCardSha;
         entry.updated = new Date().toISOString();
         entry.ver = newVer;
+        delete entry.legacy;
         delete entry.deleting;
         const nextRetired = prevRetiredBareShas.slice();
         if (activeDeleteLease && origEntrySnapshot && origEntrySnapshot.sha && !nextRetired.includes(origEntrySnapshot.sha)) {
@@ -1821,16 +4307,20 @@ export function createCharChatAdapter(deps) {
         let newWorldSha = '';
         let worldBaselineConfirmed = false;
         let legacyMigratedWorldSha = '';
+        let pubWorldAction = 'none';
+        let pubWorldReason = '';
         const prevWorldRel = String((origEntrySnapshot && origEntrySnapshot.world) || '');
         let prevWorldSnap = null;
         if (worldName) {
             const wRead = await __csReadHostWorld(worldName, { syncCache: true });
             if (wRead.status !== 'ok') {
                 const wSkipMsg = wRead.status === 'missing'
-                    ? `世界书「${worldName}」在本机不存在，已跳过上传并保留云端现有版本与同步基线`
-                    : `无法确认本机世界书「${worldName}」状态（${wRead.reason}），已跳过上传并保留云端现有版本与同步基线`;
+                    ? `世界书「${worldName}」在本机不存在，已跳过上传并保留云端现有版本与原有同步记录`
+                    : `无法确认本机世界书「${worldName}」状态（${wRead.reason}），已跳过上传并保留云端现有版本与原有同步记录`;
                 console.warn('[chat-sync] ' + wSkipMsg);
-                try { toastr.warning(`⚠️ ${wSkipMsg}`); } catch { }
+                if (!quiet) { try { toastr.warning(`⚠️ ${wSkipMsg}`); } catch { } }
+                pubWorldAction = wRead.status === 'missing' ? 'missing_local' : 'read_error';
+                pubWorldReason = wRead.reason || '';
             } else {
                 const wc = wRead.text;
                 let worldToWrite = String(wc);
@@ -1861,6 +4351,7 @@ export function createCharChatAdapter(deps) {
                         }
                     }
                 }
+                pubWorldAction = worldDecision === 'skipCloudEdited' ? 'conflict_skipped' : (worldDecision === 'skip' ? 'unchanged' : 'uploaded');
                 worldBaselineConfirmed = (worldDecision !== 'skipCloudEdited');
                 newWorldRel = `cards/${entry.id}.${newVer}.world.json`;
                 newWorldPath = `${base}/${newWorldRel}`;
@@ -1882,7 +4373,64 @@ export function createCharChatAdapter(deps) {
                     }
                     if (!worldAlreadyApplied) {
                         await __cleanupUnreferencedWorldFile(charName, newWorldRel);
-                        await __cleanupUnreferencedStagedVersion(newFilePath);
+                        const wOrphanKey = `${charName}#${entry.id}#orphan#${newVer}`;
+                        let wOrphanPrefix = bodyPartPrefix;
+                        const wOrphanRec = {
+                            stage: 'cleanup_staged',
+                            backendSig: __csCardBackendSig(),
+                            charName,
+                            cardId: entry.id,
+                            ver: newVer,
+                            file: newRelFile,
+                            sha: localCardSha,
+                            expectedMode: bodyExpectedMode,
+                            partPrefix: wOrphanPrefix,
+                            partChunks: bodyPartChunks,
+                            partShas: bodyPartShas,
+                            manifestSha: bodyManifestSha,
+                            manifestCommitId: bodyManifestCommitId,
+                            manifestDeleteAttempted: false,
+                            manifestDeleted: false,
+                            prevFile: origRelFile,
+                            prevVer: (origEntrySnapshot && origEntrySnapshot.ver) || '',
+                            prevSingleSha: null,
+                            prevManifestSha: null,
+                            isPrimary: primary,
+                            forceVersioned: false,
+                        };
+                        const wCleanedOk = await __cleanupUnreferencedStagedVersion(newFilePath, {
+                            expectedSha: localCardSha,
+                            expectedMode: bodyExpectedMode,
+                            partPrefix: wOrphanPrefix,
+                            partChunks: wOrphanRec.partChunks,
+                            partShas: wOrphanRec.partShas,
+                            expectedManifestSha: wOrphanRec.manifestSha,
+                            expectedManifestCommitId: wOrphanRec.manifestCommitId,
+                            manifestDeleteAttempted: wOrphanRec.manifestDeleteAttempted,
+                            manifestDeleted: wOrphanRec.manifestDeleted,
+                            onBeforeManifestDelete: async (parsedMan, curMan) => {
+                                const pfx = String((parsedMan && parsedMan.partPrefix) || wOrphanPrefix || '').trim();
+                                if (!pfx) return;
+                                wOrphanPrefix = pfx;
+                                wOrphanRec.partPrefix = pfx;
+                                wOrphanRec.partChunks = Number((parsedMan && parsedMan.chunks) || wOrphanRec.partChunks || 0) || 0;
+                                wOrphanRec.manifestSha = String((curMan && curMan.sha) || wOrphanRec.manifestSha || '');
+                                wOrphanRec.manifestCommitId = String((curMan && curMan.lastCommitId) || wOrphanRec.manifestCommitId || '');
+                                wOrphanRec.manifestDeleteAttempted = true;
+                                await __csSetCardPendingOp(wOrphanKey, { ...wOrphanRec }, {
+                                    strict: true, label: '删除世界书失败暂存分块清单前持久化唯一前缀与清单版本',
+                                });
+                            },
+                            onAfterManifestDelete: async () => {
+                                wOrphanRec.manifestDeleteAttempted = true;
+                                wOrphanRec.manifestDeleted = true;
+                                await __csSetCardPendingOp(wOrphanKey, { ...wOrphanRec, manifestDeleteAttempted: true, manifestDeleted: true }, {
+                                    strict: false, label: '标记世界书失败暂存清单已删除',
+                                });
+                            },
+                        });
+                        if (wCleanedOk) await __csClearCardPendingOp(wOrphanKey, newVer);
+                        else await __csSetCardPendingOp(wOrphanKey, { ...wOrphanRec, partPrefix: wOrphanPrefix }, { strict: false, label: '记录世界书失败暂存卡清理待办' }).catch(() => {});
                         throw wPutErr;
                     }
                 }
@@ -1906,6 +4454,14 @@ export function createCharChatAdapter(deps) {
             file: finalEntry.file,
             worldFile: newWorldRel,
             sha: localCardSha,
+            expectedMode: bodyExpectedMode,
+            partPrefix: bodyPartPrefix,
+            partChunks: bodyPartChunks,
+            partShas: bodyPartShas,
+            manifestSha: bodyManifestSha,
+            manifestCommitId: bodyManifestCommitId,
+            manifestDeleteAttempted: bodyManifestDeleteAttempted,
+            manifestDeleted: bodyManifestDeleted,
             hadOrigin: Boolean(origEntrySnapshot),
             prevFile: origRelFile,
             prevSha: (origEntrySnapshot && origEntrySnapshot.sha) || '',
@@ -1925,12 +4481,71 @@ export function createCharChatAdapter(deps) {
             forceVersioned: forceVersionedMirror,
         };
 
+        const persistStagedBodyPrefixBeforeDelete = async (parsedMan, curMan) => {
+            const pfx = String((parsedMan && parsedMan.partPrefix) || bodyPartPrefix || '').trim();
+            if (!pfx) return;
+            bodyPartPrefix = pfx;
+            bodyPartChunks = Number((parsedMan && parsedMan.chunks) || bodyPartChunks || 0) || 0;
+            bodyManifestSha = String((curMan && curMan.sha) || bodyManifestSha || '');
+            bodyManifestCommitId = String((curMan && curMan.lastCommitId) || bodyManifestCommitId || '');
+            bodyManifestDeleteAttempted = true;
+            basePendingRec.partPrefix = pfx;
+            basePendingRec.partChunks = bodyPartChunks;
+            basePendingRec.manifestSha = bodyManifestSha;
+            basePendingRec.manifestCommitId = bodyManifestCommitId;
+            basePendingRec.manifestDeleteAttempted = true;
+            await __csSetCardPendingOp(taskKey, { ...basePendingRec, stage: 'cleanup_staged' }, {
+                strict: true, label: '删除已作废分块清单前持久化唯一前缀与清单版本以支持断网续清',
+            });
+        };
+        const markStagedBodyManifestDeleted = async () => {
+            bodyManifestDeleteAttempted = true;
+            bodyManifestDeleted = true;
+            basePendingRec.manifestDeleteAttempted = true;
+            basePendingRec.manifestDeleted = true;
+            await __csSetCardPendingOp(taskKey, { ...basePendingRec, stage: 'cleanup_staged', manifestDeleteAttempted: true, manifestDeleted: true }, {
+                strict: false, label: '标记已作废分块清单已删除',
+            });
+        };
+
+        // 发 cards.json CAS 之前再次确认旧权威与主卡镜像未被并发替换为未来未知版本（v > 2）；若发现则安全清理未引用暂存件并零索引变更中止！
+        try {
+            await assertMultiTargetsSupportedFormat();
+        } catch (vFutureErr) {
+            if (newWorldRel) await __cleanupUnreferencedWorldFile(charName, newWorldRel);
+            const cOkV = await __cleanupUnreferencedStagedVersion(newFilePath, {
+                expectedSha: localCardSha,
+                expectedMode: bodyExpectedMode,
+                partPrefix: bodyPartPrefix,
+                partChunks: bodyPartChunks,
+                partShas: bodyPartShas,
+                expectedManifestSha: bodyManifestSha,
+                expectedManifestCommitId: bodyManifestCommitId,
+                manifestDeleteAttempted: bodyManifestDeleteAttempted,
+                manifestDeleted: bodyManifestDeleted,
+                onBeforeManifestDelete: persistStagedBodyPrefixBeforeDelete,
+                onAfterManifestDelete: markStagedBodyManifestDeleted,
+            });
+            if (cOkV) await __csClearCardPendingOp(taskKey, finalEntry.ver);
+            throw vFutureErr;
+        }
+
         // 发 cards.json CAS 之前必须先可靠落盘待办并回读核实；保存失败则清理未引用暂存对象并零索引变更中止（绝不影响同卡其它操作待办）！
         try {
             await __csSetCardPendingOp(taskKey, basePendingRec, { strict: true, label: '保存角色卡发布恢复记录' });
         } catch (persistErr) {
             if (newWorldRel) await __cleanupUnreferencedWorldFile(charName, newWorldRel);
-            await __cleanupUnreferencedStagedVersion(newFilePath);
+            await __cleanupUnreferencedStagedVersion(newFilePath, {
+                expectedSha: localCardSha,
+                expectedMode: bodyExpectedMode,
+                partPrefix: bodyPartPrefix,
+                partChunks: bodyPartChunks,
+                partShas: bodyPartShas,
+                expectedManifestSha: bodyManifestSha,
+                expectedManifestCommitId: bodyManifestCommitId,
+                manifestDeleteAttempted: bodyManifestDeleteAttempted,
+                manifestDeleted: bodyManifestDeleted,
+            });
             throw persistErr;
         }
 
@@ -2025,7 +4640,19 @@ export function createCharChatAdapter(deps) {
             if (recoveredAppliedIdx) {
                 publishedIdx = recoveredAppliedIdx;
             } else if (confirmedDead) {
-                const cleanedOk = await __cleanupUnreferencedStagedVersion(newFilePath);
+                const cleanedOk = await __cleanupUnreferencedStagedVersion(newFilePath, {
+                    expectedSha: localCardSha,
+                    expectedMode: bodyExpectedMode,
+                    partPrefix: bodyPartPrefix,
+                    partChunks: bodyPartChunks,
+                    partShas: bodyPartShas,
+                    expectedManifestSha: bodyManifestSha,
+                    expectedManifestCommitId: bodyManifestCommitId,
+                    manifestDeleteAttempted: bodyManifestDeleteAttempted,
+                    manifestDeleted: bodyManifestDeleted,
+                    onBeforeManifestDelete: persistStagedBodyPrefixBeforeDelete,
+                    onAfterManifestDelete: markStagedBodyManifestDeleted,
+                });
                 const worldCleanedOk = newWorldRel ? await __cleanupUnreferencedWorldFile(charName, newWorldRel) : true;
                 if (cleanedOk && worldCleanedOk) {
                     await __csClearCardPendingOp(taskKey, finalEntry.ver);
@@ -2046,9 +4673,14 @@ export function createCharChatAdapter(deps) {
             isPrimary: Boolean(publishedIdx && publishedIdx.primary === finalEntry.id),
         }, { strict: false, label: '更新角色卡镜像恢复记录' }).catch(() => {});
 
-        // 安全回收已被取代的上一代文件与旧代世界书（严格按写前快照 SHA 校验且确认无人共享，绝不触及 newFilePath / newWorldPath）
+        // 安全回收已被取代的上一代文件与旧代世界书（严格按写前快照 SHA 与旧索引摘要校验且确认无人共享，绝不触及 newFilePath / newWorldPath 或他端新内容）
         if (origFilePath && origFilePath !== newFilePath) {
-            try { await __cleanupSupersededCardFile(origFilePath, origBodySnap); } catch { }
+            try {
+                await __cleanupSupersededCardFile(origFilePath, {
+                    ...origBodySnap,
+                    expectedSha: (origEntrySnapshot && origEntrySnapshot.sha) || '',
+                });
+            } catch { }
         }
         if (prevWorldRel && prevWorldRel !== finalEntry.world) {
             try { await __cleanupUnreferencedWorldFile(charName, prevWorldRel, (prevWorldSnap && prevWorldSnap.sha) || '', (prevWorldSnap && prevWorldSnap.lastCommitId) || ''); } catch { }
@@ -2141,13 +4773,14 @@ export function createCharChatAdapter(deps) {
                         // 本次发布与镜像写入均已完成，且已确认新赢家镜像完整，正常收口返回 true（不把后发升级误报成旧发布失败）！
                         if (mirErr && mirErr.code === 'CARD_FORMAT_CONFLICT') {
                             await __csRetireCausalPredecessorMirrorOp(charName, finalEntry.id, origEntrySnapshot && origEntrySnapshot.ver);
+                            setDetail('uploaded', pubWorldAction, pubWorldReason);
                             saveSettingsDebounced();
                             return true;
                         }
                     }
                     throw mirErr;
                 }
-                if (!__isCardConflictErr(mirErr) && !(mirErr && mirErr.code === 'MIRROR_POST_VERIFY_FAILED')) {
+                if (!__isCardConflictErr(mirErr) && !(mirErr && mirErr.code === 'MIRROR_POST_VERIFY_FAILED') && !(mirErr && mirErr.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') && !(mirErr && mirErr.code === 'CARD_LEGACY_V1_MIGRATION_BLOCKED')) {
                     // mirrorLost 核验：若兼容镜像实际已写入且写后复核确认与当前权威一致，清待办并准确返回成功！
                     let mirrorActuallyDone = false;
                     try {
@@ -2162,9 +4795,29 @@ export function createCharChatAdapter(deps) {
                         settings.lastCloudSha[`${base}/character.png`] = localCardSha;
                         await __csClearCardPendingOp(taskKey, finalEntry.ver);
                         await __csRetireCausalPredecessorMirrorOp(charName, finalEntry.id, origEntrySnapshot && origEntrySnapshot.ver);
+                        setDetail('uploaded', pubWorldAction, pubWorldReason);
                         saveSettingsDebounced();
                         return true;
                     }
+                }
+                if (mirErr && mirErr.code === 'CARD_MANIFEST_UNSUPPORTED_VERSION') {
+                    // 跨文件最后窗口遇到更新版本镜像：权威卡已发布，保留新版镜像绝不覆写也不盲回滚，保留待办供升级后恢复并如实提示
+                    setDetail('published_mirror_unsupported', pubWorldAction, pubWorldReason);
+                    if (detailOut) detailOut.mirrorError = 'CARD_MANIFEST_UNSUPPORTED_VERSION';
+                    try { toastr.warning(`⚠️ 角色卡「${charName}」新版已发布到云端，但兼容镜像为更新版本格式，已保留新版镜像未覆盖；请升级插件后再同步`); } catch { }
+                    mirErr.csPendingRecovery = true;
+                    mirErr.csCardPublished = true;
+                    throw mirErr;
+                }
+                if (mirErr && mirErr.code === 'CARD_LEGACY_V1_MIGRATION_BLOCKED') {
+                    // 跨文件最后窗口（权威卡发布后）兼容镜像突变为旧版 v1 固定分块：
+                    // 区分已发布与未发布，保留旧版兼容路径绝不覆写也不静默清待办，抛出可识别冲突！
+                    setDetail('published_mirror_legacy_v1_blocked', pubWorldAction, pubWorldReason);
+                    if (detailOut) detailOut.mirrorError = 'CARD_LEGACY_V1_MIGRATION_BLOCKED';
+                    try { toastr.warning(`⚠️ 角色卡「${charName}」新版已发布到多卡索引，但旧兼容镜像为旧版固定分块格式且未覆盖；请待所有设备升级后再同步`); } catch { }
+                    mirErr.csPendingRecovery = true;
+                    mirErr.csCardPublished = true;
+                    throw mirErr;
                 }
                 // mirrorReject：角色卡本体与权威索引已发布，兼容镜像未完成 ⇒ 保留本操作待办并明确提示，禁止伪装成功！
                 try { toastr.warning(`⚠️ 角色卡「${charName}」已发布到云端，兼容镜像同步失败，恢复后将自动补齐（无需重新导出）`); } catch { }
@@ -2178,24 +4831,31 @@ export function createCharChatAdapter(deps) {
             await __csClearCardPendingOp(taskKey, finalEntry.ver);
             await __csRetireCausalPredecessorMirrorOp(charName, finalEntry.id, origEntrySnapshot && origEntrySnapshot.ver);
         }
+        setDetail('uploaded', pubWorldAction, pubWorldReason);
         saveSettingsDebounced();
         return true;
     }
 
     // 上传世界书（单卡模式）：采用与卡级模式完全一致的确认语义——
     // 使用本次 PUT 自身返回的确认摘要（绝不把随后 GET 到的他端并发新版 SHA 误记成本机基线！），skipCloudEdited 绝不覆盖基线。
-    async function __uploadWorldFor(charName, worldName, wp, entry) {
+    async function __uploadWorldFor(charName, worldName, wp, entry, opts = {}) {
+        const quiet = Boolean(opts && opts.quiet);
         const wRead = await __csReadHostWorld(worldName, { syncCache: true });
         if (wRead.status !== 'ok') {
             const wSkipMsg = wRead.status === 'missing'
-                ? `世界书「${worldName}」在本机不存在，已跳过上传并保留云端现有版本与同步基线`
-                : `无法确认本机世界书「${worldName}」状态（${wRead.reason}），已跳过上传并保留云端现有版本与同步基线`;
+                ? `世界书「${worldName}」在本机不存在，已跳过上传并保留云端现有版本与原有同步记录`
+                : `无法确认本机世界书「${worldName}」状态（${wRead.reason}），已跳过上传并保留云端现有版本与原有同步记录`;
             console.warn('[chat-sync] ' + wSkipMsg);
-            try { toastr.warning(`⚠️ ${wSkipMsg}`); } catch { }
-            return { skipped: true, status: wRead.status, reason: wRead.reason };
+            if (!quiet) { try { toastr.warning(`⚠️ ${wSkipMsg}`); } catch { } }
+            return {
+                skipped: true,
+                action: wRead.status === 'missing' ? 'missing_local' : 'read_error',
+                status: wRead.status,
+                reason: wRead.reason || '',
+            };
         }
         const wc = wRead.text;
-        const wCloud = await Gitee.getText(wp);
+        const wCloud = await Gitee.getText(wp, { allowTreeMiss: true });
         const cid = (entry && entry.id) || '__single__';
         const hadLogical = __csHasLogicalWorldBaseline(charName, cid, worldName);
         const rememberSha = __csGetWorldBaselineSha(charName, cid, worldName, wp, true);
@@ -2220,16 +4880,19 @@ export function createCharChatAdapter(deps) {
             }
             if (entry) { entry.world = wp.slice(`sync/${charName}/`.length); entry.worldName = worldName; }
             console.log(`[chat-sync] 世界书「${worldName}」已上传云端`);
+            return { action: 'uploaded' };
         } else if (dec.action === 'skip') {
             console.log(`[chat-sync] 世界书「${worldName}」已与云端一致, 跳过`);
             settings.lastCloudSha[wp] = wCloud.sha;
             __csSetWorldBaselineSha(charName, cid, worldName, wCloud.sha);
             if (entry) { entry.world = wp.slice(`sync/${charName}/`.length); entry.worldName = worldName; }
+            return { action: 'unchanged' };
         } else { // skipCloudEdited
             if (!hadLogical && rememberSha) {
                 __csSetWorldBaselineSha(charName, cid, worldName, rememberSha);
             }
             console.warn(`[chat-sync] 世界书「${worldName}」云端在上次同步后已被修改, 跳过覆盖(保留云端更新版)`);
+            return { action: 'conflict_skipped' };
         }
     }
 
@@ -2283,7 +4946,7 @@ export function createCharChatAdapter(deps) {
             return null;
         }
         if (!chatText) { __chatReadIssue(plan.localName, '读取为空(服务端没返回内容)'); return null; }
-        const cloud = await getCloudChat(p).catch(error => { __chatReadIssue(plan.localName, error.message); return undefined; });
+        const cloud = await getCloudChat(p, { allowTreeMiss: true }).catch(error => { __chatReadIssue(plan.localName, error.message); return undefined; });
         if (cloud === undefined) return null;
         const preflight = preDecisions?.get(plan.localName);
         if (preDecisions && (!preflight || preflight.error || preflight.revision !== __csCloudChatRevision(cloud))) {
@@ -2441,34 +5104,66 @@ export function createCharChatAdapter(deps) {
             const cur = getContext().characters?.[getContext().characterId];
             const isCur = cur && __stemOf(cur.avatar) === __stemOf(avatar);
             const worldName = isCur ? (currentWorldName() || '') : (((__charByAvatar(avatar) || {}).data?.extensions?.world) || '');
-            showBusy(0, 0, `上传 ${label}`);
+            const batchQuiet = Boolean(opts && opts.batchQuiet);
+            const expDetail = {};
+            showBusy(0, 0, `上传角色「${label}」`);
             try {
-                await exportCharacter(name, worldName, { avatar });
+                await exportCharacter(name, worldName, { avatar, quiet: batchQuiet, detailOut: expDetail });
             } catch (e) {
-                if (e && e.csPending) { toastr.warning(e.message); return false; } // 待确认配对 = 跳过，不算失败
+                if (e && e.csPending) { if (!batchQuiet) toastr.warning(e.message); return false; } // 待确认配对 = 跳过，不算失败
                 throw e;
             }
             const chatItems = chatItems0 || await getCharChatFileNames(name, avatar);
             const { uploaded, skipped } = await exportChats(name, chatItems, preDecisions, avatar);
             const readIssues = __chatReadIssuesTake();
             const emptySkipped = __csEmptyChatTake();   // ★0.13.46：真·空聊天（本机没有消息）——温和一句话，不吓人
-            const msg = `已同步角色「${label}」：卡 + ${worldName ? '世界书 + ' : ''}${uploaded.length} 个聊天已同步${skipped.length ? `，${skipped.length} 个已是最新` : ''}${emptySkipped ? `，另跳过 ${emptySkipped} 条空聊天（本机就没有消息）` : ''}${readIssues.length ? `，⚠ ${readIssues.length} 条聊天读取失败或发生变化（已跳过）` : ''} ✅`;
-            if (readIssues.length) { toastr.warning(msg, '部分聊天未上传', { timeOut: 12000 }); } else { toastr.success(msg); }
-            if (readIssues.length) {
-                // 单条异常不打扰阅读：挂机上传时也能事后查到是哪几条（整段可复制）
-                try {
-                    const txt = escapeHtml(__chatReadIssuesText(readIssues)).replace(/\n/g, '<br>');
-                    await __csPopupChoice('⚠ 这些聊天未上传',
-                        `以下 ${readIssues.length} 条聊天已跳过上传（<b>云端原有内容没有被覆盖</b>）：<br>` +
-                        '<textarea readonly style="width:100%;height:180px;font-family:monospace;font-size:.72em;background:rgba(0,0,0,.25);color:var(--SmartThemeBodyColor,#ddd);border:1px solid var(--SmartThemeBorderColor,#444);border-radius:4px;padding:6px" onclick="this.select()">' + txt + '</textarea>',
-                        [{ text: '知道了', result: 1, classes: ['popup-button-ok'] }], 1);
-                } catch { }
+            const cardAction = expDetail.cardAction || 'uploaded';
+            const worldAction = expDetail.worldAction || 'none';
+            const worldSkippedOrWarn = worldAction === 'missing_local' || worldAction === 'read_error' || worldAction === 'conflict_skipped';
+            if (opts && opts.detailOut && typeof opts.detailOut === 'object') {
+                Object.assign(opts.detailOut, {
+                    cardAction,
+                    worldAction,
+                    worldReason: expDetail.worldReason || '',
+                    chatsUploaded: uploaded.length,
+                    chatsUpToDate: skipped.length,
+                    chatsEmpty: emptySkipped,
+                    readIssuesCount: readIssues.length,
+                });
+            }
+            if (!batchQuiet) {
+                const cardTxt = cardAction === 'skipped'
+                    ? '角色卡已是最新'
+                    : (cardAction === 'mirror_repaired' ? '角色卡已补齐兼容镜像' : '角色卡已上传');
+                let worldTxt = '';
+                if (worldName) {
+                    if (worldAction === 'uploaded') worldTxt = '，世界书已上传';
+                    else if (worldAction === 'unchanged') worldTxt = '，世界书已是最新';
+                    else if (worldAction === 'conflict_skipped') worldTxt = '，⚠ 关联世界书云端已有新版（已保留云端版）';
+                    else if (worldAction === 'missing_local') worldTxt = '，⚠ 关联世界书在本机不存在（已跳过，云端未改动）';
+                    else if (worldAction === 'read_error') worldTxt = '，⚠ 关联世界书读取失败（已跳过，云端未改动）';
+                }
+                const chatTxt = `${uploaded.length} 个聊天已同步${skipped.length ? `，${skipped.length} 个已是最新` : ''}${emptySkipped ? `，另跳过 ${emptySkipped} 条空聊天（本机就没有消息）` : ''}${readIssues.length ? `，⚠ ${readIssues.length} 条聊天读取失败或发生变化（已跳过）` : ''}`;
+                const msg = `已同步角色「${label}」：${cardTxt}${worldTxt}，${chatTxt}${readIssues.length || worldSkippedOrWarn ? '' : ' ✅'}`;
+                if (readIssues.length) { toastr.warning(msg, '部分聊天未上传', { timeOut: 12000 }); }
+                else if (worldSkippedOrWarn) { toastr.warning(msg, '角色已同步（世界书未上传）', { timeOut: 10000 }); }
+                else { toastr.success(msg); }
+                if (readIssues.length) {
+                    // 单条异常不打扰阅读：挂机上传时也能事后查到是哪几条（整段可复制）
+                    try {
+                        const txt = escapeHtml(__chatReadIssuesText(readIssues)).replace(/\n/g, '<br>');
+                        await __csPopupChoice('⚠ 这些聊天未上传',
+                            `以下 ${readIssues.length} 条聊天已跳过上传（<b>云端原有内容没有被覆盖</b>）：<br>` +
+                            '<textarea readonly style="width:100%;height:180px;font-family:monospace;font-size:.72em;background:rgba(0,0,0,.25);color:var(--SmartThemeBodyColor,#ddd);border:1px solid var(--SmartThemeBorderColor,#444);border-radius:4px;padding:6px" onclick="this.select()">' + txt + '</textarea>',
+                            [{ text: '知道了', result: 1, classes: ['popup-button-ok'] }], 1);
+                    } catch { }
+                }
             }
             return true;
         } catch (e) {
             console.warn('[chat-sync] 上传角色失败', e);
             throw e;
-        } finally { __csReleaseBusy(__lockTok); }
+        } finally { hideBusy(); __csReleaseBusy(__lockTok); }
     }
 
     // 批量上传：遍历本地所有角色，逐个按名字同步（卡+世界书+全部聊天）。不切换当前聊天/角色。
@@ -2478,6 +5173,7 @@ export function createCharChatAdapter(deps) {
         // 改: 独立防连点标志(不占同步锁), 锁由每个角色的 pushCurrentCharacter 自持
         if (window.__csAllPushRunning) { toastr.warning('全部角色上传已在进行中，本次忽略'); return; }
         window.__csAllPushRunning = true;
+        let batchTok = null;
         try {
         // 0.13.0：遍历「卡」而不是「名字」——同名多卡会被展开成多条，各传各的（原先两张同名卡都会解析到第一张）
         const chars = (getContext().characters || []).filter((x) => x && x.name && !String(x.name).startsWith('Group'));
@@ -2485,25 +5181,48 @@ export function createCharChatAdapter(deps) {
         if (!total) { toastr.warning('本地没有可上传的角色'); return; }
         const dupNames = new Set(chars.map((x) => x.name).filter((n, i, a) => a.indexOf(n) !== i));
         // 防误点：全部级操作先确认一次（增量机制会跳过已最新的，不会重复上传）
-        if (!await csConfirm('⚠ 上传全部角色', `将把本地 <b>${total}</b> 张角色卡同步到云端（内容一致的会自动跳过，不会重复上传）。${dupNames.size ? `<br>其中 <b>${dupNames.size}</b> 个名字有多张卡（同名卡），会按卡面分开各存各的。` : ''}<br>确定开始吗？`)) return;
+        if (!skipConfirm && !await csConfirm('⚠ 上传全部角色', `将把本地 <b>${total}</b> 张角色卡同步到云端（内容一致的会自动跳过，不会重复上传）。${dupNames.size ? `<br>其中 <b>${dupNames.size}</b> 个名字有多张卡（同名卡），会按卡面分开各存各的。` : ''}<br>确定开始吗？`)) return;
         setStatus(`正在同步全部角色：0/${total}…`);
+        batchTok = beginBatchProgress('正在上传全部角色', total);
+        if (typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree({ fresh: true });
         let ok = 0, fail = 0, skipped = 0;
+        let cardUploaded = 0, cardSkipped = 0, chatsUploaded = 0, worldSkippedCount = 0, chatIssueCount = 0;
         const failedNames = []; const skippedNames = [];
         for (let i = 0; i < total; i++) {
+            if (i > 0 && typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree();
             const name = chars[i].name;
             const avatar = __stemOf(chars[i].avatar) + '.png';
             const label = dupNames.has(name) ? `${name}（卡面 ${__stemOf(avatar)}）` : name;
             setStatus(`正在同步全部角色：${i + 1}/${total}（${label}）…`);
-            showBusy(i + 1, total, `正在上传全部角色「${label}」`, label); // 0.12.134 进度卡片名带上当前角色
+            updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped });
             try {
-                const r = await pushCurrentCharacter(name, { presetDecision, avatar });
+                const detail = {};
+                const r = await pushCurrentCharacter(name, { presetDecision, avatar, batchQuiet: true, detailOut: detail });
                 if (r === false) { skipped++; skippedNames.push(label); } // 内部抢锁失败/待确认配对=被跳过, 如实计
-                else ok++;
+                else {
+                    ok++;
+                    if (detail.cardAction === 'skipped') cardSkipped++;
+                    else cardUploaded++;
+                    chatsUploaded += Number(detail.chatsUploaded || 0);
+                    chatIssueCount += Number(detail.readIssuesCount || 0);
+                    if (detail.worldAction === 'missing_local' || detail.worldAction === 'read_error' || detail.worldAction === 'conflict_skipped') {
+                        worldSkippedCount++;
+                    }
+                }
             } catch (e) { fail++; failedNames.push(label); console.warn('[chat-sync] 角色同步失败', label, e); setStatus(`角色「${label}」同步失败`); }
+            updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped });
         }
         setStatus('');
-        toastr.success(`✅ 全部角色同步完成：成功 ${ok}，失败 ${fail}${skipped ? `，跳过 ${skipped}` : ''} / 共 ${total}${failedNames.length ? `（失败：${csShortList(failedNames)}）` : ''}${skippedNames.length ? `（跳过：${csShortList(skippedNames)}）` : ''}`);
-        } finally { window.__csAllPushRunning = false; }
+        endBatchProgress(batchTok); batchTok = null;
+        const detailParts = [];
+        if (cardUploaded || cardSkipped) detailParts.push(`角色卡上传 ${cardUploaded}、已是最新跳过 ${cardSkipped}`);
+        if (chatsUploaded) detailParts.push(`聊天上传 ${chatsUploaded} 个`);
+        if (worldSkippedCount) detailParts.push(`世界书未上传 ${worldSkippedCount} 个`);
+        if (chatIssueCount) detailParts.push(`聊天跳过异常 ${chatIssueCount} 条`);
+        const summaryMsg = `全部角色同步完成：完成 ${ok}，失败 ${fail}${skipped ? `，跳过 ${skipped}` : ''} / 共 ${total}${detailParts.length ? `（${detailParts.join('；')}）` : ''}${failedNames.length ? `（失败：${csShortList(failedNames)}）` : ''}${skippedNames.length ? `（跳过：${csShortList(skippedNames)}）` : ''}`;
+        csSumToast(summaryMsg, fail + chatIssueCount, worldSkippedCount ? 'info' : 'success');
+        return { ok, fail, skipped, total, cardUploaded, cardSkipped, chatsUploaded, worldSkippedCount, chatIssueCount, failedNames, skippedNames };
+        } finally { if (batchTok) endBatchProgress(batchTok); window.__csAllPushRunning = false; }
     }
 
     // 批量导入：遍历云端 sync/ 下所有角色，逐个整包导入（卡+聊天），并在整次操作范围内统一按本机世界书目标文件分组执行世界书写入：
@@ -2513,6 +5232,7 @@ export function createCharChatAdapter(deps) {
     async function importAllCharacters() {
         const __lockTok = __csTryBusy('op_1084');
         if (!__lockTok) { toastr.warning('已有同步在进行中，本次跳过，稍后再试'); return; }
+        let batchTok = null;
         try {
         let names = [];
         try { names = await Gitee.listDir('sync'); } catch (e) { toastr.error('读取云端角色失败：' + e.message); return; }
@@ -2521,13 +5241,16 @@ export function createCharChatAdapter(deps) {
         if (!await csConfirm('⚠ 导入全部云端角色', `将从云端导入 <b>${names.length}</b> 个角色整包（包含：角色卡、<b>角色关联世界书（本地同名绑定书将被云端版本覆盖）</b>及全部聊天）。<br>本地已有的卡不会重复导入、也不会生成复制卡；若某张卡栏目空白会自动用云端补回。确定开始吗？`)) return { canceled: true, ok: 0, fail: 0 };
         const total = names.length;
         setStatus(`正在导入云端角色：0/${total}…`);
-        showBusy(0, total, `导入全部云端角色`);
+        batchTok = beginBatchProgress('正在导入全部云端角色', total);
+        if (typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree({ fresh: true });
         const charOutcome = new Map(); // charName -> { failed: boolean, reason: string }
         const deferredWorldPlan = { items: [] };
+        let okSoFar = 0, failSoFar = 0;
         for (let i = 0; i < total; i++) {
+            if (i > 0 && typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree();
             const name = names[i];
             setStatus(`正在导入云端角色：${i + 1}/${total}（${name}）…`);
-            showBusy(i + 1, total, `正在导入全部云端角色「${name}」`, name); // 0.12.134 进度卡片名带上当前角色
+            updateBatchProgress(batchTok, { current: i + 1, itemName: name, done: okSoFar, fail: failSoFar });
             try {
                 // 顶层 csConfirm 已明确向用户告知并获授权覆盖角色关联世界书，此处透传 targetScope:'all' + worldConflict:'authorized'，
                 // 并通过 deferWorldPlan 把所有角色的世界书汇总到整次整包阶段统一去重与冲突保护！
@@ -2539,19 +5262,24 @@ export function createCharChatAdapter(deps) {
                 });
                 if (r && (r.ok === false || r.partial || r.chatError)) {
                     charOutcome.set(name, { failed: true, reason: r.worldError || r.chatError || '部分导入失败' });
+                    failSoFar++;
                     setStatus(`角色「${name}」部分导入失败`);
                 } else {
                     charOutcome.set(name, { failed: false, reason: '' });
+                    okSoFar++;
                 }
             }
             catch (e) {
                 charOutcome.set(name, { failed: true, reason: String((e && e.message) || e) });
+                failSoFar++;
                 console.warn('[chat-sync] 导入失败', name, e);
                 setStatus(`角色「${name}」导入失败`);
             }
+            updateBatchProgress(batchTok, { current: i + 1, itemName: name, done: okSoFar, fail: failSoFar });
         }
         // 阶段二：跨角色统一按实际目标文件分组执行世界书计划（同目标同内容去重单写，同目标不同内容拒写保原件并标记相关角色部分失败）
         if (deferredWorldPlan.items.length) {
+            updateBatchProgress(batchTok, { itemName: '正在统一处理关联世界书' });
             const batchWorldRes = await __csExecuteWorldbookPlanGroups(deferredWorldPlan.items, { needCharConfirm: false });
             for (const [errChar, errMsgs] of batchWorldRes.failedByChar.entries()) {
                 const prev = charOutcome.get(errChar) || { failed: false, reason: '' };
@@ -2573,10 +5301,10 @@ export function createCharChatAdapter(deps) {
             else ok++;
         }
         setStatus('');
-        hideBusy();
+        endBatchProgress(batchTok); batchTok = null;
         csSumToast(`云端导入完成：成功 ${ok}，失败 ${fail} / 共 ${total}${failedNames.length ? `（失败：${failedNames.join('、')}）` : ''}`, fail, 'success');
         return { ok, fail, failedNames };
-        } finally { __csReleaseBusy(__lockTok); }
+        } finally { if (batchTok) endBatchProgress(batchTok); __csReleaseBusy(__lockTok); }
     }
 
     // 部分角色上传：只上传用户勾选的角色（逐个按名字同步，不切换当前聊天/角色）
@@ -2605,27 +5333,40 @@ export function createCharChatAdapter(deps) {
         if (!total) { toastr.warning('未选择要上传的角色'); return; }
         if (total > selKeys.length) setStatus(`选中项里有同名卡，已展开成 ${total} 张卡…`);
         setStatus(`正在上传选中角色：0/${total}…`);
-        showBusy(0, total, `上传选中角色`);
-        let ok = 0, fail = 0, skipLocal = 0;
+        let batchTok = beginBatchProgress('正在上传选中角色', total);
+        let ok = 0, fail = 0, skipLocal = 0, worldSkippedCount = 0;
         const skipReasons = []; // {name, reason}
         const failReasons = [];
-        for (let i = 0; i < total; i++) {
-            const { name, avatar, label } = jobs[i];
-            setStatus(`正在上传选中角色：${i + 1}/${total}（${label}）…`);
-            showBusy(i + 1, total, `上传选中角色`, label);
-            // 本地没有这张卡（云端视图勾了云端名但本地无同名）→ 跳过并说明
-            if (!avatar) { skipLocal++; skipReasons.push({ name, reason: '本地无同名角色' }); continue; }
-            try {
-                const r = await pushCurrentCharacter(name, { avatar });
-                if (r === false) { skipLocal++; skipReasons.push({ name: label, reason: '待确认配对或同步锁占用' }); } else ok++;
-            } catch (e) { fail++; failReasons.push({ name: label, reason: (e && e.message) || String(e) }); console.warn('[chat-sync] 角色上传失败', label, e); }
-        }
-        setStatus('');
-        hideBusy();
-        const skipTxt = skipReasons.length ? `，跳过 ${skipLocal}（${csShortList(skipReasons.map(x=>`${x.name}:${x.reason}`))}）` : '';
-        const failTxt = failReasons.length ? `，失败 ${fail}（${csShortList(failReasons.map(x=>`${x.name}:${x.reason}`))}）` : '';
-        csSumToast(`选中角色上传：成功 ${ok} / 共 ${total}${skipTxt}${failTxt}`, fail);   // ★0.13.38-⑧：带失败项 ⇒ 警示色（文案不改）
-        return { ok, fail, skipLocal, skipReasons, failReasons };
+        try {
+            if (typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree({ fresh: true });
+            for (let i = 0; i < total; i++) {
+                if (i > 0 && typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree();
+                const { name, avatar, label } = jobs[i];
+                setStatus(`正在上传选中角色：${i + 1}/${total}（${label}）…`);
+                updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipLocal });
+                // 本地没有这张卡（云端视图勾了云端名但本地无同名）→ 跳过并说明
+                if (!avatar) { skipLocal++; skipReasons.push({ name, reason: '本地无同名角色' }); updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipLocal }); continue; }
+                try {
+                    const detail = {};
+                    const r = await pushCurrentCharacter(name, { avatar, batchQuiet: true, detailOut: detail });
+                    if (r === false) { skipLocal++; skipReasons.push({ name: label, reason: '待确认配对或同步锁占用' }); }
+                    else {
+                        ok++;
+                        if (detail.worldAction === 'missing_local' || detail.worldAction === 'read_error' || detail.worldAction === 'conflict_skipped') {
+                            worldSkippedCount++;
+                        }
+                    }
+                } catch (e) { fail++; failReasons.push({ name: label, reason: (e && e.message) || String(e) }); console.warn('[chat-sync] 角色上传失败', label, e); }
+                updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipLocal });
+            }
+            setStatus('');
+            endBatchProgress(batchTok); batchTok = null;
+            const wbTxt = worldSkippedCount ? `，世界书未上传 ${worldSkippedCount}` : '';
+            const skipTxt = skipReasons.length ? `，跳过 ${skipLocal}（${csShortList(skipReasons.map(x=>`${x.name}:${x.reason}`))}）` : '';
+            const failTxt = failReasons.length ? `，失败 ${fail}（${csShortList(failReasons.map(x=>`${x.name}:${x.reason}`))}）` : '';
+            csSumToast(`选中角色上传：成功 ${ok} / 共 ${total}${wbTxt}${skipTxt}${failTxt}`, fail);   // ★0.13.38-⑧：带失败项 ⇒ 警示色（文案不改）
+            return { ok, fail, skipLocal, worldSkippedCount, skipReasons, failReasons };
+        } finally { if (batchTok) endBatchProgress(batchTok); setStatus(''); }
     }
 
     // 部分角色导入：只导入用户勾选的云端角色（静默不跳转）；
@@ -2633,6 +5374,7 @@ export function createCharChatAdapter(deps) {
     async function importSelectedCharacters(charNames, opts = {}) {
         const __lockTok = __csTryBusy('op_1169');
         if (!__lockTok) { toastr.warning('已有同步在进行中，本次跳过，稍后再试'); return; }
+        let batchTok = null;
         try {
         // 0.13.0 → Round 20：保留选择类型（local / cloud#cardId / cloud#legacy / name / invalid），绝不丢弃 legacy 标志或把单选静默扩大为全选！
         const selKeys = (charNames || []).filter(Boolean);
@@ -2647,15 +5389,18 @@ export function createCharChatAdapter(deps) {
         let prevCharIdx = undefined;
         try { const cc = getContext(); if (cc.characterId !== undefined) prevCharIdx = cc.characterId; } catch {}
         setStatus(`正在导入选中角色：0/${total}…`);
-        showBusy(0, total, `导入选中角色`);
+        batchTok = beginBatchProgress('正在导入选中角色', total);
+        if (typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree({ fresh: true });
         let ok = 0, fail = 0, skipCloud = 0;
         const failedNames = []; const failedReasons = []; const skipCloudNames = [];
         for (let i = 0; i < total; i++) {
+            if (i > 0 && typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree();
             const it = items[i];
             if (it.kind === 'invalid') {
                 fail++;
                 failedNames.push(it.raw);
                 failedReasons.push({ name: it.raw, reason: '本地或云端所选角色卡已不存在或无法解析，请刷新列表后重选' });
+                updateBatchProgress(batchTok, { current: i + 1, itemName: it.raw, done: ok, fail, skipped: skipCloud });
                 continue;
             }
             const name = it.name;
@@ -2664,7 +5409,7 @@ export function createCharChatAdapter(deps) {
                 if (it.kind === 'cloud' && it.cardId) { const idx = await __cardsLoad(name); const e = idx ? __entryOf(idx, it.cardId) : null; if (e && e.hint) label = `${name}（卡面 ${__stemOf(e.hint)}）`; }
             } catch { }
             setStatus(`正在导入选中角色：${i + 1}/${total}（${label}）…`);
-            showBusy(i + 1, total, `导入选中角色`, label);
+            updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipCloud });
             const targetScope = it.kind === 'local'
                 ? 'avatar'
                 : (it.kind === 'cloud' ? (it.legacy ? 'legacy_single' : 'card_id') : 'all');
@@ -2687,6 +5432,7 @@ export function createCharChatAdapter(deps) {
                 } else ok++;
             }
             catch (e) { fail++; failedNames.push(label); failedReasons.push({ name: label, reason: (e && e.message) || String(e) }); console.warn('[chat-sync] 导入失败', label, e); }
+            updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipCloud });
         }
         // 批量结束：恢复导入前的当前角色（避免 TT 批量落盘 .chat 时切到最后一个导入角色）
         try {
@@ -2696,12 +5442,12 @@ export function createCharChatAdapter(deps) {
             }
         } catch (e) { console.warn('[chat-sync] 恢复原角色失败', e); }
         setStatus('');
-        hideBusy();
+        endBatchProgress(batchTok); batchTok = null;
         const skipTxt = skipCloudNames.length ? `，跳过(云端无该角色) ${skipCloud}（${skipCloudNames.join('、')}）` : '';
         const failTxt = failedReasons.length ? `，失败 ${fail}（${failedReasons.map(x=>`${x.name}:${x.reason}`).join('、')}）` : '';
         csSumToast(`选中角色导入：成功 ${ok} / 共 ${total}${skipTxt}${failTxt}`, fail);   // ★0.13.38-⑧
         return { ok, fail, skipCloud, skipCloudNames, failReasons: failedReasons };
-        } finally { __csReleaseBusy(__lockTok); }
+        } finally { if (batchTok) endBatchProgress(batchTok); __csReleaseBusy(__lockTok); }
     }
 
 
@@ -3098,7 +5844,7 @@ export function createCharChatAdapter(deps) {
             const charName = currentCharName();
             if (!charName) { toastr.warning('当前没有打开的单人角色'); return; }
             await pullCharacterChats(charName);
-        } finally { __csReleaseBusy(__lockTok); }
+        } finally { window.__csBusyBatch = ''; __csReleaseBusy(__lockTok); }
     }
 
     // ============ 单「当前聊天」粒度的上传/下载（需求2+3：与「全部聊天」区分） ============
@@ -3971,7 +6717,9 @@ export function createCharChatAdapter(deps) {
             let wCloudObj = null;
             let wReadCloudErr = '';
             try {
-                wCloudObj = await Gitee.getText(fullCloudPath);
+                wCloudObj = planItem.explicitRef
+                    ? await Gitee.getText(fullCloudPath)
+                    : await Gitee.getText(fullCloudPath, { allowTreeMiss: true });
             } catch (e) {
                 wReadCloudErr = String((e && e.message) || e || '云端世界书读取失败');
             }
@@ -4058,13 +6806,15 @@ export function createCharChatAdapter(deps) {
                     fileList = await listCloudChatFiles(charName);
                 } catch (err) {
                     dirListErr = err;
-                    recordDiag('warn', 'chat-import-st', '云端聊天目录读取失败：' + String(err && err.message || err), { charName }, [settings.token, settings.cfKey]);
+                    recordDiag('warn', 'chat-import-st', '云端聊天目录读取失败', { category: classifyError(err), ...(err && err.code ? { code: String(err.code) } : {}), ...(err && err.status ? { status: Number(err.status) } : {}), error: String((err && err.message) || err) }, [settings.token, settings.cfKey]);
                     if (classifyError(err) === 'auth') throw err;
                 }
                 if (!fileList.length) {
                     let listCloud = null;
                     try {
-                        listCloud = await Gitee.getText(`sync/${charName}/chat-list.json`);
+                        listCloud = dirListErr
+                            ? await Gitee.getText(`sync/${charName}/chat-list.json`)
+                            : await Gitee.getText(`sync/${charName}/chat-list.json`, { allowTreeMiss: true });
                     } catch (listErr) {
                         if (dirListErr) throw dirListErr;
                         throw listErr;
@@ -4314,7 +7064,7 @@ export function createCharChatAdapter(deps) {
                 fileList = await listCloudChatFiles(charName);
             } catch (err) {
                 dirListErr = err;
-                recordDiag('warn', 'chat-import-tt', 'TT 云端聊天目录读取失败：' + String(err && err.message || err), { charName }, [settings.token, settings.cfKey]);
+                recordDiag('warn', 'chat-import-tt', 'TT 云端聊天目录读取失败', { category: classifyError(err), ...(err && err.code ? { code: String(err.code) } : {}), ...(err && err.status ? { status: Number(err.status) } : {}), error: String((err && err.message) || err) }, [settings.token, settings.cfKey]);
                 if (classifyError(err) === 'auth') throw err;
             }
             if (!fileList.length) {

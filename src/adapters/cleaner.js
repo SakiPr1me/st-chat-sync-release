@@ -1,15 +1,15 @@
 // 聊天记录清理器适配器（零 DOM 依赖：列表聚合 + 预览提取 + 双向归属预检/CAS墓碑/精确续删）
 // 完整保留关口① 15 轮独立审计验证的全部删除安全与宿主落盘回读核验机制。
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { EXTENSION_NAME as extensionName } from '../shared/state.js?b=0.14.0';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.0';
+import { EXTENSION_NAME as extensionName } from '../shared/state.js?b=0.15.0';
 import {
     classifyChatCloudFile,
     chatFileBelongsToStem,
     parseCloudChatManifest,
     parseDeletingChatManifest,
-} from '../core/chat-storage.js?b=0.14.0';
-import { parseJsonlMessages } from '../core/chat-merge.js?b=0.14.0';
+} from '../core/chat-storage.js?b=0.15.0';
+import { parseJsonlMessages } from '../core/chat-merge.js?b=0.15.0';
 
 function escapeHtmlBasic(s) {
     return String(s == null ? '' : s)
@@ -96,9 +96,9 @@ export function createCleanerAdapter(deps) {
             try {
                 const r = await fetch('/api/characters/chats', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar }) });
                 if (r.ok) { const arr = await r.json(); if (Array.isArray(arr)) localRows = arr.filter((x) => x && x.file_name); }
-            } catch (e) { recordDiag('cleaner.listLocal', '读取本地聊天列表失败: ' + charName, e); }
+            } catch (e) { recordDiag('cleaner.listLocal', '读取本地聊天列表失败', e); }
         }
-        const cloudEntries = await __cachedListEntries(`sync/${charName}/chats`).catch((e) => { recordDiag('cleaner.listCloud', '读取云端聊天目录失败: ' + charName, e); return []; });
+        const cloudEntries = await __cachedListEntries(`sync/${charName}/chats`).catch((e) => { recordDiag('cleaner.listCloud', '读取云端聊天目录失败', e); return []; });
         // 读取已登记清单（用于识别历史遗留的独立数字后缀聊天如 one.p1.jsonl，避免被隐藏）
         const registeredLogical = new Set();
         try {

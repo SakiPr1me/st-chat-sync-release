@@ -2,7 +2,7 @@
 // Plugin constants, default settings schema, CONFIG_KEEP_KEYS, and settings migration (zero DOM dependency).
 
 export const EXTENSION_NAME = 'st_chat_sync';
-export const PLUGIN_VERSION = '0.14.0';
+export const PLUGIN_VERSION = '0.15.0';
 
 export const DEFAULT_SETTINGS = {
     owner: '',
@@ -26,6 +26,7 @@ export const DEFAULT_SETTINGS = {
     uploadBundle: undefined,
     connSlots: [],
     autoUpdate: true,
+    ghBatchCommit: false,
     floatEnabled: true,
     branchHud: true,
     floatUploadChat: true,
@@ -39,7 +40,7 @@ export const CONFIG_KEEP_KEYS = new Set([
     'owner', 'repo', 'token',
     'lastCloudSha', 'lastLocalMTime', 'lastCloudMsgSha',
     'syncMap', 'backend', 'cfUrl', 'cfKey', 'cfName',
-    'cardBind', 'cardPending', 'connSlots', 'gitlabBranch',
+    'cardBind', 'cardPending', 'connSlots', 'gitlabBranch', 'ghBatchCommit',
 ]);
 
 export const CS_CF_ADDR_FIXED_EXAMPLE = 'https://ywp-sync-f4e30b.pages.dev';

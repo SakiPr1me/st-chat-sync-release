@@ -1,8 +1,8 @@
 // 同名卡身份内核（零 DOM 依赖，支持纯 Node 单测与浏览器 ESM 双运行）
 // 职责：cards.json 读写与 CAS 乐观合并、cardBind / cardPending、按内容 SHA 自愈认领、chatOwners 归属、
 //       老单卡 character.png 物化迁移、以及单卡云端安全删除（无静默吞错、共享世界书保护）。
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.14.0';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.0';
+import { b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.15.0';
 
 export function stemOf(avatar) {
     return String(avatar || '').replace(/\.png$/i, '');
@@ -200,34 +200,39 @@ export function createCardIdentity(deps) {
             return { idx: cloneCardsIndex(hit.idx), sha: hit.sha, lastCommitId: hit.lastCommitId || '' };
         }
         const path = cardsPath(key);
+        const allowTreeMiss = Boolean(opts && opts.allowTreeMiss);
         let c;
         try {
-            c = await transport.getText(path);
+            c = allowTreeMiss
+                ? await transport.getText(path, { allowTreeMiss: true })
+                : await transport.getText(path);
         } catch (err) {
-            recordDiag('warn', 'card-identity', `读取 cards.json 失败：${key}`, { path, error: String((err && err.message) || err) });
+            recordDiag('warn', 'card-identity', '读取 cards.json 失败', { path, error: String((err && err.message) || err) });
             if (strict) throw err;
             return { idx: null, sha: null, lastCommitId: '' };
         }
         if (!c) {
-            cardsCache[key] = { idx: null, sha: null, lastCommitId: '', ts: now() };
+            if (!allowTreeMiss) {
+                cardsCache[key] = { idx: null, sha: null, lastCommitId: '', ts: now() };
+            }
             return { idx: null, sha: null, lastCommitId: '' };
         }
         let parsed = null;
         try {
             parsed = JSON.parse(c.content || '');
         } catch (parseErr) {
-            const err = new SyncError(`云端角色卡索引损坏（JSON 解析失败）：${key}`, {
+            const err = new SyncError('云端角色卡索引损坏（JSON 解析失败）', {
                 category: 'integrity', code: 'CARDS_INDEX_CORRUPT', path, cause: parseErr,
             });
-            recordDiag('error', 'card-identity', err.message, { path });
+            recordDiag('error', 'card-identity', '云端角色卡索引损坏（JSON 解析失败）', { path, code: err.code, category: err.category });
             if (strict) throw err;
             return { idx: null, sha: null, lastCommitId: '' };
         }
         if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cards)) {
-            const err = new SyncError(`云端角色卡索引格式无效（缺少 cards 数组）：${key}`, {
+            const err = new SyncError('云端角色卡索引格式无效（缺少 cards 数组）', {
                 category: 'integrity', code: 'CARDS_INDEX_INVALID', path,
             });
-            recordDiag('error', 'card-identity', err.message, { path });
+            recordDiag('error', 'card-identity', '云端角色卡索引格式无效（缺少 cards 数组）', { path, code: err.code, category: err.category });
             if (strict) throw err;
             return { idx: null, sha: null, lastCommitId: '' };
         }
@@ -790,14 +795,15 @@ export function createCardIdentity(deps) {
 
     // 把云端的 character.png（老数据 / 旧版本产物）登记成一条卡记录，并补一份权威副本 cards/<id>.png。
     // 严格读取目录（不把 503 吞成空数组导致误覆盖老卡！）
-    async function legacyMaterialize(charName, idx, localB64, localSha, entriesIn) {
+    async function legacyMaterialize(charName, idx, localB64, localSha, entriesIn, opts = {}) {
         const base = `sync/${charName}`;
         const entries = entriesIn || await transport.listEntries(base);
         const single = entries.find((e) => e && e.type === 'file' && e.name === 'character.png');
         const hasMan = entries.some((e) => e && e.type === 'file' && e.name === 'character.png.manifest.json');
         if (!single && !hasMan) return null;
-        const id = idGen();
-        const entry = { id, file: `cards/${id}.png`, hint: '', name: charName, sha: '', updated: '', mirror: true, legacy: true };
+        const id = (opts && opts.preallocatedId) || idGen();
+        const relFile = (opts && opts.stagedRelFile) || `cards/${id}.png`;
+        const entry = { id, file: relFile, hint: '', name: charName, sha: '', updated: '', mirror: true, legacy: true };
         let b64 = '';
         if (single && !hasMan && localSha && single.sha === localSha && localB64) b64 = localB64;
         if (!b64) {
@@ -809,8 +815,20 @@ export function createCardIdentity(deps) {
                 category: 'integrity', code: 'LEGACY_CARD_READ_EMPTY', path: `${base}/character.png`,
             });
         }
-        await cardPutSmart(`${base}/cards/${id}.png`, b64.replace(/\s/g, ''));
-        entry.sha = localSha && single && single.sha === localSha ? localSha : await cardShaOfB64(b64);
+        const cleanB64 = b64.replace(/\s/g, '');
+        entry.sha = localSha && single && single.sha === localSha ? localSha : await cardShaOfB64(cleanB64);
+        if (opts && typeof opts.onBeforeWrite === 'function') {
+            await opts.onBeforeWrite({ ...entry, cleanB64 });
+        }
+        const putRes = await cardPutSmart(`${base}/${relFile}`, cleanB64, {
+            charName,
+            expectedSnapshot: { singleSha: null, manifestSha: null },
+            ...(opts && typeof opts.onBeforePartsUpload === 'function' ? { onBeforePartsUpload: opts.onBeforePartsUpload } : {}),
+            ...(opts && typeof opts.onBeforeManifestCommit === 'function' ? { onBeforeManifestCommit: opts.onBeforeManifestCommit } : {}),
+        });
+        if (opts && typeof opts.onAfterWrite === 'function') {
+            await opts.onAfterWrite({ ...entry }, putRes || {});
+        }
         entry.updated = new Date(now()).toISOString();
         idx.cards.push(entry);
         return entry;
@@ -1060,7 +1078,7 @@ export function createCardIdentity(deps) {
                     deleted++;
                 } catch (e) {
                     failedFiles.push({ path: group.manifest.path, error: String((e && e.message) || e) });
-                    recordDiag('warn', 'card-delete', `删除清单失败，已止步保留全部引用分块：${group.manifest.path}`, { error: String((e && e.message) || e) });
+                    recordDiag('warn', 'card-delete', '删除清单失败，已止步保留全部引用分块', { path: group.manifest.path, error: String((e && e.message) || e) });
                     return false; // 清单删除失败/结果不明 ⇒ 绝不继续删其引用分块！
                 }
                 for (const pt of group.parts) {
@@ -1072,7 +1090,7 @@ export function createCardIdentity(deps) {
                         deleted++;
                     } catch (e) {
                         failedFiles.push({ path: pt.path, error: String((e && e.message) || e) });
-                        recordDiag('warn', 'card-delete', `删除分块失败：${pt.path}`, { error: String((e && e.message) || e) });
+                        recordDiag('warn', 'card-delete', '删除分块失败', { path: pt.path, error: String((e && e.message) || e) });
                     }
                 }
             }
@@ -1085,7 +1103,7 @@ export function createCardIdentity(deps) {
                     deleted++;
                 } catch (e) {
                     failedFiles.push({ path: group.single.path, error: String((e && e.message) || e) });
-                    recordDiag('warn', 'card-delete', `删除文件失败：${group.single.path}`, { error: String((e && e.message) || e) });
+                    recordDiag('warn', 'card-delete', '删除文件失败', { path: group.single.path, error: String((e && e.message) || e) });
                     return false;
                 }
             }
@@ -1321,7 +1339,7 @@ export function createCardIdentity(deps) {
                     );
                     // 仅在真正无 cards.json（!latestAfterIdx）时才把目录里的 character.png 视为无索引单卡；版本化空索引下残留镜像不算卡！
                     if (!recreatedUnboundLegacyWorld && !latestAfterIdx) {
-                        const baseNow = await transport.listEntries(base);
+                        const baseNow = await transport.listEntries(base, { fresh: true });
                         recreatedUnboundLegacyWorld = baseNow.some((e) => e && e.type === 'file' && (e.name === 'character.png' || e.name === 'character.png.manifest.json'));
                     }
                 }
@@ -1343,7 +1361,7 @@ export function createCardIdentity(deps) {
                         warnings.push('世界书已被并发更新，已保留新版：' + worldTarget.path);
                     } else {
                         failedFiles.push({ path: worldTarget.path, error: String((e && e.message) || e) });
-                        recordDiag('warn', 'card-delete', `删除卡片世界书失败：${worldTarget.path}`, { error: String((e && e.message) || e) });
+                        recordDiag('warn', 'card-delete', '删除卡片世界书失败', { path: worldTarget.path, error: String((e && e.message) || e) });
                         // 清理中断时持久化世界书清理待办，重载后安全续清且绝不误删任何仍在引用的对象！
                         if (typeof setPendingCardOp === 'function') {
                             const wKey = `${charName}#world#${origWorld}#${now()}`;

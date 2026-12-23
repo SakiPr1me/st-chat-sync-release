@@ -6,10 +6,11 @@
 //   - P1: User 人设上传/备份/下载读取云端 .meta.json 不再吞掉网络错误（防止弱网把人设名/描述覆盖成空）；
 //   - P1: 酒馆助手脚本上传/删云端不再把网络异常吞成 404。
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { gitBlobSha, jsonStableString, safeName as __safeName } from '../shared/codec.js?b=0.14.0';
-import { PLUGIN_VERSION, CONFIG_KEEP_KEYS } from '../shared/state.js?b=0.14.0';
-import { humanBytes } from './cleaner.js?b=0.14.0';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.0';
+import { gitBlobSha, jsonStableString, safeName as __safeName } from '../shared/codec.js?b=0.15.0';
+import { PLUGIN_VERSION, CONFIG_KEEP_KEYS } from '../shared/state.js?b=0.15.0';
+import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.0';
+import { humanBytes } from './cleaner.js?b=0.15.0';
 
 export const CONN_PRESET_GROUPS = [
     { key: 'openai_settings', apiId: 'openai', label: '预设', cloudDir: 'config-sync/connections/openai' },
@@ -208,8 +209,18 @@ export function createConfigItemsAdapter(deps) {
         }
         return null;
     }
-    // 上传选中连接预设到云端（增量: 云端===本地跳过; 云端被另一端改过→跳过覆盖保留云端版，与世界书 decideWorldUpload 同守卫）
-    async function pushSelectedConnPresets(items) { // items: [{apiId, name}]
+    function __normalizeConnItem(raw) {
+        if (typeof raw === 'string') return parseCfgItem(raw);
+        if (raw && typeof raw === 'object') {
+            return {
+                apiId: String(raw.apiId || 'openai'),
+                name: String(raw.name || ''),
+            };
+        }
+        return { apiId: 'openai', name: '' };
+    }
+    // 上传选中连接预设到云端（增量: 云端===本地跳过; 云端被另一端改过→跳过覆盖保留云端版，GitHub 批量原子提交启用时按有界批次合并提交）
+    async function pushSelectedConnPresets(items) { // items: [{apiId, name}] 或 ["openai|name" | "name"]
         if (!Array.isArray(items) || !items.length) { toastr.warning('未选择要上传的预设'); return null; }
         __lastSettingsData = null; // 本地状态判定必须基于实时数据(缓存会漏掉刚删除/新增的预设)
         const __lockTok = __csTryBusy('op_3850');
@@ -217,34 +228,114 @@ export function createConfigItemsAdapter(deps) {
         try {
             const ok = [], skipped = [], skippedManual = [], fail = []; const failReasons = [];
             showBusy(0, items.length, '上传预设');
-            for (let i = 0; i < items.length; i++) {
-                const { apiId, name } = items[i];
-                showBusy(i + 1, items.length, `上传预设 ${name || '未命名'}`, name);
+            const pushOneConnSingle = async (apiId, name) => {
+                const safeLabel = name || '(未命名预设)';
                 try {
+                    if (!name) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: '预设名称为空' }); return; }
                     const raw = await _getLocalConnPreset(apiId, name);
-                    if (!raw) { fail.push(name); failReasons.push({ name, reason: '本地无该预设' }); continue; }
+                    if (!raw) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: '本地无该预设' }); return; }
                     const [preset] = stripPresetSensitiveFields(raw); // 默认剥离连接/敏感字段(同 ST 官方导入默认)
                     const g = CONN_PRESET_GROUPS.find(x => x.apiId === apiId);
                     const p = `${g.cloudDir}/${name}.json`;
                     const cloud = await Gitee.getText(p);
                     const text = JSON.stringify(preset);
-                    if (cloud && String(cloud.content) === String(text)) { skipped.push(name); settings.lastCloudSha[p] = cloud.sha; continue; }
+                    if (cloud && String(cloud.content) === String(text)) { skipped.push(name); settings.lastCloudSha[p] = cloud.sha; return; }
                     // 【清洗优先于守卫】云端旧数据带敏感字段但剥离后与本地一致 → 不是内容冲突, 直接重传清洗版
                     if (cloud) {
                         try {
                             const [cloudPreset, cloudDirty] = stripPresetSensitiveFields(JSON.parse(cloud.content));
                             if (cloudDirty && jsonStableString(cloudPreset) === jsonStableString(preset)) {
                                 settings.lastCloudSha[p] = (await Gitee.putText(p, text, cloud.sha, `sync conn preset ${name} (clean sensitive)`)) || settings.lastCloudSha[p];
-                                ok.push(name); continue;
+                                ok.push(name); return;
                             }
-                        } catch (ce) { recordDiag('config.conn.cloudParse', '解析云端连接预设 JSON 失败: ' + name, ce); }
+                        } catch (ce) { recordDiag('config.conn.cloudParse', '解析云端连接预设 JSON 失败', ce); }
                     }
                     // 云端在上次同步后被另一端改过 → 不静默覆盖（保留云端版，想用云端就先"导入"它）
                     const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[p] : undefined;
-                    if (cloud && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); continue; }
+                    if (cloud && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); return; }
                     settings.lastCloudSha[p] = (await Gitee.putText(p, text, cloud?.sha, `sync conn preset ${name}`)) || settings.lastCloudSha[p];
                     ok.push(name);
-                } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+                } catch (e) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: (e && e.message) || String(e) }); }
+            };
+
+            const canBatch = Boolean(
+                typeof Gitee.isBatchCommitEnabled === 'function'
+                && Gitee.isBatchCommitEnabled()
+                && typeof Gitee.captureBatchBase === 'function'
+                && typeof Gitee.commitBatch === 'function'
+            );
+            if (canBatch) {
+                const preparedItems = [];
+                for (let i = 0; i < items.length; i++) {
+                    const { apiId, name } = __normalizeConnItem(items[i]);
+                    const safeLabel = name || '(未命名预设)';
+                    try {
+                        if (!name) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: '预设名称为空' }); continue; }
+                        const raw = await _getLocalConnPreset(apiId, name);
+                        if (!raw) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: '本地无该预设' }); continue; }
+                        const [preset] = stripPresetSensitiveFields(raw);
+                        const g = CONN_PRESET_GROUPS.find(x => x.apiId === apiId);
+                        const p = `${g.cloudDir}/${name}.json`;
+                        const text = JSON.stringify(preset);
+                        const localBlobSha = (await gitBlobSha(new TextEncoder().encode(text))).toLowerCase();
+                        preparedItems.push({ apiId, name, label: safeLabel, path: p, preset, text, localBlobSha });
+                    } catch (e) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: (e && e.message) || String(e) }); }
+                }
+                if (preparedItems.length) {
+                    await runBoundedGitHubBatchUpload({
+                        transport: Gitee,
+                        items: preparedItems,
+                        batchMessage: (batch) => `sync ${batch.length} conn preset(s)`,
+                        onProgress: (done, total, label) => showBusy(done, total, `上传预设 ${label}`, label),
+                        checkItemAtBase: async (item, base, meta) => {
+                            if (meta.exists && meta.sha && meta.sha.toLowerCase() === item.localBlobSha) {
+                                return { action: 'skip', cloudSha: meta.sha };
+                            }
+                            if (meta.exists) {
+                                const cloud = await Gitee.readTextAtBase(base, item.path, meta);
+                                if (cloud && String(cloud.content) === String(item.text)) {
+                                    return { action: 'skip', cloudSha: cloud.sha };
+                                }
+                                if (cloud) {
+                                    try {
+                                        const [cloudPreset, cloudDirty] = stripPresetSensitiveFields(JSON.parse(cloud.content));
+                                        if (cloudDirty && jsonStableString(cloudPreset) === jsonStableString(item.preset)) {
+                                            return { action: 'upload', text: item.text, expectedSha: cloud.sha };
+                                        }
+                                    } catch (ce) { recordDiag('config.conn.cloudParse', '解析云端连接预设 JSON 失败', ce); }
+                                }
+                                const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[item.path] : undefined;
+                                if (rememberSha && String(rememberSha).toLowerCase() !== String(meta.sha || '').toLowerCase()) {
+                                    return { action: 'fail', reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' };
+                                }
+                                return { action: 'upload', text: item.text, expectedSha: meta.sha };
+                            }
+                            return { action: 'upload', text: item.text, expectedSha: null };
+                        },
+                        onItemCommitted: (item, sha) => {
+                            settings.lastCloudSha[item.path] = (typeof sha === 'string' && sha) ? sha : item.localBlobSha;
+                            ok.push(item.name);
+                        },
+                        onItemSkipped: (item, cloudSha) => {
+                            if (cloudSha) settings.lastCloudSha[item.path] = cloudSha;
+                            skipped.push(item.name);
+                        },
+                        onItemFailed: (item, reason) => {
+                            fail.push(item.name);
+                            failReasons.push({ name: item.name, reason });
+                        },
+                        onItemFallbackSingle: async (item) => {
+                            await pushOneConnSingle(item.apiId, item.name);
+                        },
+                    });
+                }
+            } else {
+                for (let i = 0; i < items.length; i++) {
+                    const { apiId, name } = __normalizeConnItem(items[i]);
+                    const safeLabel = name || '(未命名预设)';
+                    showBusy(i + 1, items.length, `上传预设 ${safeLabel}`, safeLabel);
+                    await pushOneConnSingle(apiId, name);
+                }
             }
             hideBusy();
             saveSettingsDebounced(); // 落盘 lastCloudSha 记忆
@@ -292,11 +383,13 @@ export function createConfigItemsAdapter(deps) {
             const batchMode = { applyAll: false, decision: null };
             showBusy(0, items.length, '导入预设');
             for (let i = 0; i < items.length; i++) {
-                const { apiId, name } = items[i];
-                showBusy(i + 1, items.length, `导入预设 ${name || '未命名'}`, name);
+                const { apiId, name } = __normalizeConnItem(items[i]);
+                const safeLabel = name || '(未命名预设)';
+                showBusy(i + 1, items.length, `导入预设 ${safeLabel}`, safeLabel);
                 try {
+                    if (!name) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: '预设名称为空' }); continue; }
                     const g = CONN_PRESET_GROUPS.find(x => x.apiId === apiId);
-                    if (!g) { fail.push(name); failReasons.push({ name, reason: '仅支持 OpenAI 预设' }); continue; }
+                    if (!g) { fail.push(safeLabel); failReasons.push({ name: safeLabel, reason: '仅支持 OpenAI 预设' }); continue; }
                     const p = `${g.cloudDir}/${name}.json`;
                     const cloud = await Gitee.getText(p);
                     if (!cloud) { fail.push(name); failReasons.push({ name, reason: '云端无该预设' }); continue; }
@@ -405,28 +498,90 @@ export function createConfigItemsAdapter(deps) {
     }
     async function pushSelectedThemes(names) {
         if (!Array.isArray(names) || !names.length) { toastr.warning('未选择要上传的主题'); return null; }
+        __lastSettingsData = null; // 必须读取最新本地主题（避免沿用此前预设/配置缓存）
         const __lockTok = __csTryBusy('op_4050');
         if (!__lockTok) { toastr.warning('已有同步在进行中'); return null; }
         try {
             const ok = [], skipped = [], skippedManual = [], fail = []; const failReasons = [];
             const local = await _themeLocalList();
             showBusy(0, names.length, '上传主题');
-            for (let i = 0; i < names.length; i++) {
-                const name = names[i];
-                showBusy(i + 1, names.length, `上传主题 ${name}`, name);
+            const pushOneThemeSingle = async (name) => {
                 try {
                     const item = local.find(t => t.name === name);
-                    if (!item) { fail.push(name); failReasons.push({ name, reason: '本地无该主题' }); continue; }
+                    if (!item) { fail.push(name); failReasons.push({ name, reason: '本地无该主题' }); return; }
                     const p = `${THEME_CLOUD_DIR}/${name}.json`;
                     const cloud = await Gitee.getText(p);
                     const text = JSON.stringify(item.data);
-                    if (cloud && String(cloud.content) === String(text)) { skipped.push(name); settings.lastCloudSha[p] = cloud.sha; continue; }
+                    if (cloud && String(cloud.content) === String(text)) { skipped.push(name); settings.lastCloudSha[p] = cloud.sha; return; }
                     // 云端被另一端改过 → 不静默覆盖（同连接预设守卫）
                     const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[p] : undefined;
-                    if (cloud && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); continue; }
+                    if (cloud && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); return; }
                     settings.lastCloudSha[p] = (await Gitee.putText(p, text, cloud?.sha, `sync theme ${name}`)) || settings.lastCloudSha[p];
                     ok.push(name);
                 } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+            };
+
+            const canBatch = Boolean(
+                typeof Gitee.isBatchCommitEnabled === 'function'
+                && Gitee.isBatchCommitEnabled()
+                && typeof Gitee.captureBatchBase === 'function'
+                && typeof Gitee.commitBatch === 'function'
+            );
+            if (canBatch) {
+                const preparedItems = [];
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    try {
+                        const item = local.find(t => t.name === name);
+                        if (!item) { fail.push(name); failReasons.push({ name, reason: '本地无该主题' }); continue; }
+                        const p = `${THEME_CLOUD_DIR}/${name}.json`;
+                        const text = JSON.stringify(item.data);
+                        const localBlobSha = (await gitBlobSha(new TextEncoder().encode(text))).toLowerCase();
+                        preparedItems.push({ name, label: name, path: p, text, localBlobSha });
+                    } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+                }
+                if (preparedItems.length) {
+                    await runBoundedGitHubBatchUpload({
+                        transport: Gitee,
+                        items: preparedItems,
+                        batchMessage: (batch) => `sync ${batch.length} theme(s)`,
+                        onProgress: (done, total, label) => showBusy(done, total, `上传主题 ${label}`, label),
+                        checkItemAtBase: async (item, base, meta) => {
+                            if (meta.exists && meta.sha && meta.sha.toLowerCase() === item.localBlobSha) {
+                                return { action: 'skip', cloudSha: meta.sha };
+                            }
+                            if (meta.exists) {
+                                const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[item.path] : undefined;
+                                if (rememberSha && String(rememberSha).toLowerCase() !== String(meta.sha || '').toLowerCase()) {
+                                    return { action: 'fail', reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' };
+                                }
+                                return { action: 'upload', text: item.text, expectedSha: meta.sha };
+                            }
+                            return { action: 'upload', text: item.text, expectedSha: null };
+                        },
+                        onItemCommitted: (item, sha) => {
+                            settings.lastCloudSha[item.path] = (typeof sha === 'string' && sha) ? sha : item.localBlobSha;
+                            ok.push(item.name);
+                        },
+                        onItemSkipped: (item, cloudSha) => {
+                            if (cloudSha) settings.lastCloudSha[item.path] = cloudSha;
+                            skipped.push(item.name);
+                        },
+                        onItemFailed: (item, reason) => {
+                            fail.push(item.name);
+                            failReasons.push({ name: item.name, reason });
+                        },
+                        onItemFallbackSingle: async (item) => {
+                            await pushOneThemeSingle(item.name);
+                        },
+                    });
+                }
+            } else {
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    showBusy(i + 1, names.length, `上传主题 ${name}`, name);
+                    await pushOneThemeSingle(name);
+                }
             }
             hideBusy();
             saveSettingsDebounced(); // 落盘 lastCloudSha 记忆
@@ -610,28 +765,90 @@ export function createConfigItemsAdapter(deps) {
     }
     async function pushSelectedRegex(names) {
         if (!Array.isArray(names) || !names.length) { toastr.warning('未选择要上传的正则'); return null; }
+        __lastSettingsData = null; // 必须读取最新本地正则（避免沿用此前配置缓存）
         const __lockTok = __csTryBusy('op_4255');
         if (!__lockTok) { toastr.warning('已有同步在进行中'); return null; }
         try {
             const ok = [], skipped = [], skippedManual = [], fail = []; const failReasons = [];
             const local = await _regexLocalList();
             showBusy(0, names.length, '上传全局正则');
-            for (let i = 0; i < names.length; i++) {
-                const name = names[i];
-                showBusy(i + 1, names.length, `上传正则 ${name}`, name);
+            const pushOneRegexSingle = async (name) => {
                 try {
                     const item = local.find(r => r.name === name);
-                    if (!item) { fail.push(name); failReasons.push({ name, reason: '本地无该正则' }); continue; }
+                    if (!item) { fail.push(name); failReasons.push({ name, reason: '本地无该正则' }); return; }
                     const p = `${REGEX_CLOUD_DIR}/${name}.json`;
                     const cloud = await Gitee.getText(p);
                     const text = JSON.stringify(item.data);
-                    if (cloud && String(cloud.content) === String(text)) { skipped.push(name); settings.lastCloudSha[p] = cloud.sha; continue; }
+                    if (cloud && String(cloud.content) === String(text)) { skipped.push(name); settings.lastCloudSha[p] = cloud.sha; return; }
                     // 云端被另一端改过 → 不静默覆盖（同连接预设守卫）
                     const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[p] : undefined;
-                    if (cloud && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); continue; }
+                    if (cloud && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); return; }
                     settings.lastCloudSha[p] = (await Gitee.putText(p, text, cloud?.sha, `sync regex ${name}`)) || settings.lastCloudSha[p];
                     ok.push(name);
                 } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+            };
+
+            const canBatch = Boolean(
+                typeof Gitee.isBatchCommitEnabled === 'function'
+                && Gitee.isBatchCommitEnabled()
+                && typeof Gitee.captureBatchBase === 'function'
+                && typeof Gitee.commitBatch === 'function'
+            );
+            if (canBatch) {
+                const preparedItems = [];
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    try {
+                        const item = local.find(r => r.name === name);
+                        if (!item) { fail.push(name); failReasons.push({ name, reason: '本地无该正则' }); continue; }
+                        const p = `${REGEX_CLOUD_DIR}/${name}.json`;
+                        const text = JSON.stringify(item.data);
+                        const localBlobSha = (await gitBlobSha(new TextEncoder().encode(text))).toLowerCase();
+                        preparedItems.push({ name, label: name, path: p, text, localBlobSha });
+                    } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+                }
+                if (preparedItems.length) {
+                    await runBoundedGitHubBatchUpload({
+                        transport: Gitee,
+                        items: preparedItems,
+                        batchMessage: (batch) => `sync ${batch.length} regex(s)`,
+                        onProgress: (done, total, label) => showBusy(done, total, `上传正则 ${label}`, label),
+                        checkItemAtBase: async (item, base, meta) => {
+                            if (meta.exists && meta.sha && meta.sha.toLowerCase() === item.localBlobSha) {
+                                return { action: 'skip', cloudSha: meta.sha };
+                            }
+                            if (meta.exists) {
+                                const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[item.path] : undefined;
+                                if (rememberSha && String(rememberSha).toLowerCase() !== String(meta.sha || '').toLowerCase()) {
+                                    return { action: 'fail', reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' };
+                                }
+                                return { action: 'upload', text: item.text, expectedSha: meta.sha };
+                            }
+                            return { action: 'upload', text: item.text, expectedSha: null };
+                        },
+                        onItemCommitted: (item, sha) => {
+                            settings.lastCloudSha[item.path] = (typeof sha === 'string' && sha) ? sha : item.localBlobSha;
+                            ok.push(item.name);
+                        },
+                        onItemSkipped: (item, cloudSha) => {
+                            if (cloudSha) settings.lastCloudSha[item.path] = cloudSha;
+                            skipped.push(item.name);
+                        },
+                        onItemFailed: (item, reason) => {
+                            fail.push(item.name);
+                            failReasons.push({ name: item.name, reason });
+                        },
+                        onItemFallbackSingle: async (item) => {
+                            await pushOneRegexSingle(item.name);
+                        },
+                    });
+                }
+            } else {
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    showBusy(i + 1, names.length, `上传正则 ${name}`, name);
+                    await pushOneRegexSingle(name);
+                }
             }
             hideBusy();
             saveSettingsDebounced(); // 落盘 lastCloudSha 记忆
@@ -782,7 +999,7 @@ export function createConfigItemsAdapter(deps) {
                     const mcB = await Gitee.getText(mpB);
                     if ((!meta.name || !meta.description) && mcB && mcB.content) {
                         try { const om = JSON.parse(mcB.content); if (!meta.name && om.name) meta.name = om.name; if (!meta.description && om.description) meta.description = om.description; }
-                        catch (pe) { recordDiag('user.backupMetaParse', '云端人设 meta JSON 损坏: ' + name, pe); }
+                        catch (pe) { recordDiag('user.backupMetaParse', '云端人设 meta JSON 损坏', pe); }
                     }
                     await Gitee.putText(mpB, JSON.stringify(meta, null, 2), mcB?.sha, `sync persona meta ${name}`);
                     avOk++;
@@ -985,7 +1202,7 @@ export function createConfigItemsAdapter(deps) {
                 const mc = await Gitee.getText(metaPath);
                 if ((!meta.name || !meta.description) && mc && mc.content) {
                     try { const om = JSON.parse(mc.content); if (!meta.name && om.name) meta.name = om.name; if (!meta.description && om.description) meta.description = om.description; }
-                    catch (pe) { recordDiag('user.uploadMetaParse', '云端人设 meta JSON 损坏: ' + file, pe); }
+                    catch (pe) { recordDiag('user.uploadMetaParse', '云端人设 meta JSON 损坏', pe); }
                 }
                 const metaText = JSON.stringify(meta, null, 2);
                 const writtenMetaSha = await Gitee.putText(metaPath, metaText, mc?.sha, `sync persona meta ${file}`);
@@ -1018,7 +1235,7 @@ export function createConfigItemsAdapter(deps) {
                 let meta = {};
                 if (metaC && metaC.content) {
                     try { meta = JSON.parse(metaC.content); }
-                    catch (pe) { recordDiag('user.downloadMetaParse', '云端人设 meta JSON 损坏: ' + file, pe); }
+                    catch (pe) { recordDiag('user.downloadMetaParse', '云端人设 meta JSON 损坏', pe); }
                 }
                 const f2 = base64ToFile(img.b64, file, 'image/png');
                 const fd = new FormData(); fd.append('avatar', f2); fd.append('overwrite_name', file);
@@ -1248,7 +1465,7 @@ export function createConfigItemsAdapter(deps) {
             parsed = JSON.parse(mc.content || '{}');
         } catch (e) {
             recordDiag('ext.manifestParse', '云端拓展清单 JSON 损坏', e);
-            throw new SyncError('云端拓展清单（manifest.json）格式损坏，已停止写回以防止误清空其它拓展记录：' + String((e && e.message) || e), {
+            throw new SyncError('云端拓展清单格式损坏，已停止写回以防止误清空其它拓展记录：' + String((e && e.message) || e), {
                 category: 'integrity', code: 'EXT_MANIFEST_CORRUPT', path: EXT_MANIFEST_PATH, cause: e,
             });
         }
@@ -1799,12 +2016,10 @@ export function createConfigItemsAdapter(deps) {
             const ok = [], skipped = [], fail = []; const failReasons = [];
             let secretMissed = 0; // 已开启/或配置绑了密钥，但本次没能读到明文（如密钥没绑定到该配置）
             showBusy(0, names.length, '上传Api配置');
-            for (let i = 0; i < names.length; i++) {
-                const name = names[i];
-                showBusy(i + 1, names.length, `上传Api配置 ${name}`, name);
+            const pushOneApiSingle = async (name) => {
                 try {
                     const p = _apiProfileByName(name);
-                    if (!p) { fail.push(name); failReasons.push({ name, reason: '本地无该配置' }); continue; }
+                    if (!p) { fail.push(name); failReasons.push({ name, reason: '本地无该配置' }); return; }
                     const path = `${API_CLOUD_DIR}/${__safeName(name)}.json`;
                     let secret = await _apiSecretOf(p);
                     // 本机读不到明文时：复用云端旧文件里已有的明文（同一条配置只上传一次密钥，之后不再打扰）
@@ -1821,10 +2036,10 @@ export function createConfigItemsAdapter(deps) {
                     if (cloud) {
                         let sameProfile = false, cloudHasSecret = false;
                         try { const cj = JSON.parse(cloud.content); cloudHasSecret = !!(cj && cj.secret && cj.secret.value); sameProfile = !!(cj && cj.profile && jsonStableString(cj.profile) === jsonStableString(p)); } catch { }
-                        if (sameProfile && (cloudHasSecret || !secret)) { skipped.push(name); settings.lastCloudSha[path] = cloud.sha; continue; } // profile一致且密钥不缺 → 跳过
+                        if (sameProfile && (cloudHasSecret || !secret)) { skipped.push(name); settings.lastCloudSha[path] = cloud.sha; return; } // profile一致且密钥不缺 → 跳过
                         // profile一致但云端缺密钥、本次读得到 → 补传(清洗式重传); 或首传/内容有差 → 正常覆盖
                         const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[path] : undefined;
-                        if (!sameProfile && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); continue; }
+                        if (!sameProfile && rememberSha && rememberSha !== cloud.sha) { fail.push(name); failReasons.push({ name, reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' }); return; }
                         settings.lastCloudSha[path] = (await Gitee.putText(path, text, cloud.sha, `sync api profile ${name}`)) || settings.lastCloudSha[path];
                     } else {
                         settings.lastCloudSha[path] = (await Gitee.putText(path, text, undefined, `sync api profile ${name}`)) || settings.lastCloudSha[path];
@@ -1833,6 +2048,91 @@ export function createConfigItemsAdapter(deps) {
                     delete __dirEntryCache[API_CLOUD_DIR]; // 目录缓存失效: 云端视图立刻能看到新文件
                     ok.push(name);
                 } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+            };
+
+            const canBatch = Boolean(
+                typeof Gitee.isBatchCommitEnabled === 'function'
+                && Gitee.isBatchCommitEnabled()
+                && typeof Gitee.captureBatchBase === 'function'
+                && typeof Gitee.commitBatch === 'function'
+            );
+            if (canBatch) {
+                const preparedItems = [];
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    try {
+                        const p = _apiProfileByName(name);
+                        if (!p) { fail.push(name); failReasons.push({ name, reason: '本地无该配置' }); continue; }
+                        const path = `${API_CLOUD_DIR}/${__safeName(name)}.json`;
+                        const localSecret = await _apiSecretOf(p);
+                        const draftText = JSON.stringify({ kind: 'st-connection-profile', v: 1, savedAt: new Date().toISOString(), profile: p, secret: localSecret });
+                        preparedItems.push({ name, label: name, path, profile: p, localSecret, text: draftText });
+                    } catch (e) { fail.push(name); failReasons.push({ name, reason: (e && e.message) || String(e) }); }
+                }
+                if (preparedItems.length) {
+                    const canViewSecret = await __secretCanView().catch(() => null) === true;
+                    await runBoundedGitHubBatchUpload({
+                        transport: Gitee,
+                        items: preparedItems,
+                        batchMessage: (batch) => `sync ${batch.length} api profile(s)`,
+                        onProgress: (done, total, label) => showBusy(done, total, `上传Api配置 ${label}`, label),
+                        checkItemAtBase: async (item, base, meta) => {
+                            let secret = item.localSecret;
+                            let cloud = null;
+                            if (meta.exists) {
+                                cloud = await Gitee.readTextAtBase(base, item.path, meta);
+                            }
+                            if (!secret && item.profile['secret-id'] && cloud && cloud.content) {
+                                try {
+                                    const cj = JSON.parse(cloud.content);
+                                    if (cj && cj.secret && cj.secret.value) secret = cj.secret;
+                                } catch { }
+                            }
+                            if (!secret && item.profile['secret-id'] && canViewSecret) secretMissed++;
+                            const finalText = JSON.stringify({ kind: 'st-connection-profile', v: 1, savedAt: new Date().toISOString(), profile: item.profile, secret });
+                            if (cloud) {
+                                let sameProfile = false, cloudHasSecret = false;
+                                try {
+                                    const cj = JSON.parse(cloud.content);
+                                    cloudHasSecret = !!(cj && cj.secret && cj.secret.value);
+                                    sameProfile = !!(cj && cj.profile && jsonStableString(cj.profile) === jsonStableString(item.profile));
+                                } catch { }
+                                if (sameProfile && (cloudHasSecret || !secret)) {
+                                    return { action: 'skip', cloudSha: cloud.sha };
+                                }
+                                const rememberSha = settings.lastCloudSha ? settings.lastCloudSha[item.path] : undefined;
+                                if (!sameProfile && rememberSha && String(rememberSha).toLowerCase() !== String(cloud.sha || '').toLowerCase()) {
+                                    return { action: 'fail', reason: '云端已被另一端修改，已跳过覆盖（可先导入选中）' };
+                                }
+                                return { action: 'upload', text: finalText, expectedSha: cloud.sha };
+                            }
+                            return { action: 'upload', text: finalText, expectedSha: null };
+                        },
+                        onItemCommitted: (item, sha) => {
+                            if (typeof sha === 'string' && sha) settings.lastCloudSha[item.path] = sha;
+                            _apiCloudEvict(__safeName(item.name));
+                            delete __dirEntryCache[API_CLOUD_DIR];
+                            ok.push(item.name);
+                        },
+                        onItemSkipped: (item, cloudSha) => {
+                            if (cloudSha) settings.lastCloudSha[item.path] = cloudSha;
+                            skipped.push(item.name);
+                        },
+                        onItemFailed: (item, reason) => {
+                            fail.push(item.name);
+                            failReasons.push({ name: item.name, reason });
+                        },
+                        onItemFallbackSingle: async (item) => {
+                            await pushOneApiSingle(item.name);
+                        },
+                    });
+                }
+            } else {
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    showBusy(i + 1, names.length, `上传Api配置 ${name}`, name);
+                    await pushOneApiSingle(name);
+                }
             }
             hideBusy();
             saveSettingsDebounced();
@@ -1880,7 +2180,7 @@ export function createConfigItemsAdapter(deps) {
                                 newId = await __secretWrite(parsed.secret.key, parsed.secret.value, parsed.secret.label || name);
                             } catch (se) {
                                 secretWriteErr = String((se && se.message) || se || 'writeSecret 异常');
-                                recordDiag('api.secretWrite', '写入 API 密钥失败: ' + name, se);
+                                recordDiag('api.secretWrite', '写入 API 密钥失败', se);
                             }
                         }
                         if (newId) {

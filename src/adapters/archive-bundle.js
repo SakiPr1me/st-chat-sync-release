@@ -4,9 +4,9 @@
 //   1. 读取旧指针 FULL_ARCHIVE_LATEST 时不再吞掉网络/5xx 异常（避免 cur.sha 退化为 undefined 浪费几十 MB 分块上传或破坏 CAS）；
 //   2. 清理旧归档目录传真实 f.sha（修复 GitHub/Gitee 清理失败），且清理异常写入脱敏诊断日志并返回明细，不破坏已提交的新指针。
 
-import { bytesToB64, gitBlobSha } from '../shared/codec.js?b=0.14.0';
-import { recordDiag } from '../shared/errors.js?b=0.14.0';
-import { csMapLimit } from '../core/sync-engine.js?b=0.14.0';
+import { bytesToB64, gitBlobSha } from '../shared/codec.js?b=0.15.0';
+import { recordDiag } from '../shared/errors.js?b=0.15.0';
+import { csMapLimit } from '../core/sync-engine.js?b=0.15.0';
 
 export const FULL_ARCHIVE_LATEST = 'sync-config/full-latest.json';
 
@@ -182,14 +182,14 @@ export function createArchiveBundleAdapter(deps) {
                     } catch (fe) {
                         dirHadErr = true;
                         failedFiles.push(`${f.path}: ${String((fe && fe.message) || fe)}`);
-                        recordDiag('archive.cleanOld.file', `清理旧整包分块失败: ${f.path}`, fe);
+                        recordDiag('archive.cleanOld.file', '清理旧整包分块失败', fe);
                     }
                 }
                 if (!dirHadErr) cleaned++;
                 else failedDirs.push(nm);
             } catch (de) {
                 failedDirs.push(`${nm}: ${String((de && de.message) || de)}`);
-                recordDiag('archive.cleanOld.dir', `清理旧整包目录失败: ${dp}`, de);
+                recordDiag('archive.cleanOld.dir', '清理旧整包目录失败', de);
             }
         }
         return { cleaned, failedDirs, failedFiles };
@@ -244,7 +244,7 @@ export function createArchiveBundleAdapter(deps) {
                 const chunkText = b64.slice(i * cardChunkChars, (i + 1) * cardChunkChars);
                 let sha0 = undefined;
                 try { sha0 = (await cfShaOnly(p, () => Gitee.getText(p)))?.sha || undefined; }
-                catch (e) { recordDiag('archive.chunkSha', `探测分块 SHA 失败(${p})`, e); sha0 = undefined; }
+                catch (e) { recordDiag('archive.chunkSha', '探测整包分块 SHA 失败', e); sha0 = undefined; }
                 if (sha0) {
                     try {
                         const localSha = await gitBlobSha(new TextEncoder().encode(chunkText));

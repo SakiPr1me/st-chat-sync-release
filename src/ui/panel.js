@@ -1,22 +1,22 @@
 // 设置面板 UI 渲染、差异徽章、云端占用、连接槽位管理、事件接线与一键脱敏诊断入口
 // 保持全部原有交互、DOM ID 与 #cs_pull_sel / #cs_pull_all 按钮覆盖授权语义。
 
-import { createSelfUpdater } from '../../self-update.js?b=0.14.0';
-import { recordDiag } from '../shared/errors.js?b=0.14.0';
-import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.14.0';
+import { createSelfUpdater } from '../../self-update.js?b=0.15.0';
+import { recordDiag } from '../shared/errors.js?b=0.15.0';
+import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.0';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION,
     CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH,
-} from '../shared/state.js?b=0.14.0';
-import { __csCfApiMsg } from '../transport/interface.js?b=0.14.0';
-import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.14.0';
-import { __csFloorCount } from '../core/chat-merge.js?b=0.14.0';
-import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.14.0';
-import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.14.0';
+} from '../shared/state.js?b=0.15.0';
+import { __csCfApiMsg } from '../transport/interface.js?b=0.15.0';
+import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.0';
+import { __csFloorCount } from '../core/chat-merge.js?b=0.15.0';
+import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.0';
+import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.0';
 import {
     CONN_PRESET_GROUPS, THEME_CLOUD_DIR, REGEX_CLOUD_DIR, API_CLOUD_DIR,
-} from '../adapters/config-items.js?b=0.14.0';
-import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.14.0';
+} from '../adapters/config-items.js?b=0.15.0';
+import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.0';
 
 export function createPanelUi(deps) {
     const {
@@ -522,6 +522,9 @@ export function createPanelUi(deps) {
                                 <button id="${id}_cf_help" type="button" class="cs-btn" style="flex:none;padding:2px 8px" title="怎么弄：注册 → 拿部署令牌 → 跑部署脚本 → 把打印出的整行配置串贴进上面的「配置串」框（会自动填好地址和访问码）">❓</button>
                             </div>
                             </div>
+                            <div id="${id}_gh_batch_row" style="margin-top:6px;display:${String(settings.backend || '') !== 'cf' && (String(settings.server || '').includes('github') || (!settings.server && !settings.owner)) ? '' : 'none'}">
+                                <label style="display:flex!important;align-items:center;gap:6px;font-size:.88em;cursor:pointer" title="使用 GitHub Git Data API 把同一批文件合并成 1 次原子提交（可随时关闭回到普通逐文件模式）"><input type="checkbox" id="cs_gh_batch_commit" style="margin:0;flex:none;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.ghBatchCommit === true ? 'checked' : ''}><span>GitHub 批量原子提交（实验 · 减少提交次数、多文件原子一致）</span></label>
+                            </div>
                             <div class="cs-row" style="margin-top:8px">
                                 <button id="${id}_test" type="button" class="cs-btn">连接</button>
                                 <button id="${id}_save" type="button" class="cs-btn cs-primary">保存配置</button>
@@ -852,7 +855,7 @@ export function createPanelUi(deps) {
                 }
                 for (const nm of names) {
                     if (withCards.has(nm)) {
-                        const idx = await __cardsLoad(nm).catch((e) => { recordDiag('panel.cardsLoad', '读取云端卡索引失败: ' + nm, e); return null; });
+                        const idx = await __cardsLoad(nm).catch((e) => { recordDiag('panel.cardsLoad', '读取云端卡索引失败', e); return null; });
                         const cards = (idx && Array.isArray(idx.cards)) ? idx.cards.filter((c) => c.id) : [];
                         if (cards.length) {
                             for (const c of cards) rows.push({ key: __cardKeyCloud(nm, c.id), name: nm, cardId: c.id, hint: c.hint || '', primary: idx.primary === c.id, cloudFile: c.file || `cards/${c.id}.png` });
@@ -1150,7 +1153,7 @@ export function createPanelUi(deps) {
                                             const __segN = e.chatSeg[stem] || 0;
                                             let man = null;
                                             if (e.chatMan[stem]) {
-                                                const mc = await Gitee.getText(e.chatManPath[stem]).catch((err) => { recordDiag('panel.chatManifestCheck', '核对聊天清单失败: ' + stem, err); return null; });
+                                                const mc = await Gitee.getText(e.chatManPath[stem]).catch((err) => { recordDiag('panel.chatManifestCheck', '核对聊天清单失败', err); return null; });
                                                 if (!mc || !mc.content) { chatState = 'broken'; chatWhy = '清单读不到'; break; }
                                                 try { man = JSON.parse(mc.content); } catch { man = null; }
                                                 if (man && man.deleting === true) {
@@ -1317,10 +1320,13 @@ export function createPanelUi(deps) {
             const tr = document.getElementById('cs_token_row');
             const ts = document.getElementById('cs_sep_before_token');
             const cr = document.getElementById('cs_cf_row');
+            const gbr = document.getElementById('cs_gh_batch_row');
+            const isGH = !isCF && (sel ? String(sel.value || '').includes('github') : Gitee.isGithub());
             if (rr) rr.style.display = isCF ? 'none' : '';
             if (tr) tr.style.display = isCF ? 'none' : '';
             if (ts) ts.style.display = isCF ? 'none' : '';
             if (cr) cr.style.display = isCF ? '' : 'none';
+            if (gbr) gbr.style.display = isGH ? '' : 'none';
         }
         window.__csSyncBackendRows = __csSyncBackendRows;
         // CF 档：👁 看/藏访问码
@@ -1893,7 +1899,7 @@ export function createPanelUi(deps) {
             try { const allCloud = await Gitee.listDir('sync'); cloudNames = allCloud; } catch (e) { recordDiag('panel.cleanerListSync', '清理器读取云端角色目录失败', e); }
             const hasCloudChats = async (nm) => {
                 try {
-                    const es = await Gitee.listEntries(`sync/${nm}/chats`).catch((e) => { recordDiag('panel.cleanerListChats', '清理器读取云端聊天目录失败: ' + nm, e); return []; });
+                    const es = await Gitee.listEntries(`sync/${nm}/chats`).catch((e) => { recordDiag('panel.cleanerListChats', '清理器读取云端聊天目录失败', e); return []; });
                     return es.some((e) => e.type === 'file' && /\.jsonl$/i.test(e.name) && !/\.p\d+\.jsonl$/i.test(e.name) && !/\.manifest\.json$/i.test(e.name));
                 } catch { return false; }
             };
@@ -2867,6 +2873,12 @@ export function createPanelUi(deps) {
         document.addEventListener('change', (e) => {
             if (e.target && e.target.id === 'cs_auto_upd') {
                 settings.autoUpdate = e.target.checked;
+                saveSettingsDebounced();
+                try { if (typeof saveSettings === 'function') saveSettings().catch(() => { }); } catch { }
+            }
+            if (e.target && e.target.id === 'cs_gh_batch_commit') {
+                settings.ghBatchCommit = !!e.target.checked;
+                csClearCaches();
                 saveSettingsDebounced();
                 try { if (typeof saveSettings === 'function') saveSettings().catch(() => { }); } catch { }
             }

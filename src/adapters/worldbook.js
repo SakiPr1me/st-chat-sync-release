@@ -2,8 +2,9 @@
 // 云端命名空间：worldbooks/<书名>.json （与绑卡世界书 sync/<角色>/world.json 分开）
 // 绑定卡的世界书 = 任一角色卡 data.extensions.world 引用过的 → 跳过，由角色包管理。
 
-import { gitBlobSha, jsonStableString } from '../shared/codec.js?b=0.14.0';
-import { recordDiag } from '../shared/errors.js?b=0.14.0';
+import { gitBlobSha, jsonStableString } from '../shared/codec.js?b=0.15.0';
+import { recordDiag } from '../shared/errors.js?b=0.15.0';
+import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.0';
 
 export function skipLocalWorldbook(fail, failReasons, name, reason) {
     fail.push(name);
@@ -70,7 +71,7 @@ export function createWorldbookAdapter(deps) {
         }
     }
 
-    // 上传选中本地全局世界书（增量：本地===云端则跳过）
+    // 上传选中本地全局世界书（增量：本地===云端则跳过；GitHub 批量原子提交启用时按有界批次合并提交）
     async function pushSelectedWorldbooks(names) {
         if (!Array.isArray(names) || !names.length) { toast('warning', '未选择要上传的世界书'); return null; }
         const __lockTok = tryBusy('op_2405');
@@ -78,20 +79,18 @@ export function createWorldbookAdapter(deps) {
         try {
             const ok = [], skipped = [], fail = []; const failReasons = [];
             showBusy(0, names.length, '上传全局世界书');
-            for (let i = 0; i < names.length; i++) {
-                const name = names[i];
-                showBusy(i + 1, names.length, `上传全局世界书 ${name}`, name);
+            const pushOneSingle = async (name) => {
                 try {
                     const wRead = await readHostWorld(name, { syncCache: true });
-                    if (wRead.status === 'missing') { skipLocalWorldbook(fail, failReasons, name, '本地无该世界书'); continue; }
-                    if (wRead.status !== 'ok') { skipLocalWorldbook(fail, failReasons, name, `无法确认本地世界书（${wRead.reason}）`); continue; }
+                    if (wRead.status === 'missing') { skipLocalWorldbook(fail, failReasons, name, '本地无该世界书'); return; }
+                    if (wRead.status !== 'ok') { skipLocalWorldbook(fail, failReasons, name, `无法确认本地世界书（${wRead.reason}）`); return; }
                     const wc = wRead.text;
                     const p = `worldbooks/${name}.json`;
                     const cloud = await Gitee.getText(p);
                     if (cloud && String(wc) === String(cloud.content)) {
                         settings.lastCloudSha[p] = cloud.sha;
                         skipped.push(name);
-                        continue;
+                        return;
                     }
                     const writtenSha = await Gitee.putText(p, wc, cloud?.sha, `sync worldbook ${name}`);
                     settings.lastCloudSha[p] = (typeof writtenSha === 'string' && writtenSha)
@@ -99,9 +98,82 @@ export function createWorldbookAdapter(deps) {
                         : await gitBlobSha(new TextEncoder().encode(String(wc)));
                     ok.push(name);
                 } catch (e) {
-                    recordDiag('worldbook.push', `上传全局世界书失败: ${name}`, e);
+                    recordDiag('worldbook.push', '上传全局世界书失败', e);
                     fail.push(name);
                     failReasons.push({ name, reason: (e && e.message) || String(e) });
+                }
+            };
+
+            const canBatch = Boolean(
+                typeof Gitee.isBatchCommitEnabled === 'function'
+                && Gitee.isBatchCommitEnabled()
+                && typeof Gitee.captureBatchBase === 'function'
+                && typeof Gitee.commitBatch === 'function'
+            );
+            if (canBatch) {
+                const preparedItems = [];
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    try {
+                        const wRead = await readHostWorld(name, { syncCache: true });
+                        if (wRead.status === 'missing') { skipLocalWorldbook(fail, failReasons, name, '本地无该世界书'); continue; }
+                        if (wRead.status !== 'ok') { skipLocalWorldbook(fail, failReasons, name, `无法确认本地世界书（${wRead.reason}）`); continue; }
+                        const wc = String(wRead.text);
+                        const localBlobSha = (await gitBlobSha(new TextEncoder().encode(wc))).toLowerCase();
+                        preparedItems.push({
+                            name,
+                            label: name,
+                            path: `worldbooks/${name}.json`,
+                            text: wc,
+                            localBlobSha,
+                        });
+                    } catch (e) {
+                        recordDiag('worldbook.push', '读取本地全局世界书失败', e);
+                        fail.push(name);
+                        failReasons.push({ name, reason: (e && e.message) || String(e) });
+                    }
+                }
+                if (preparedItems.length) {
+                    await runBoundedGitHubBatchUpload({
+                        transport: Gitee,
+                        items: preparedItems,
+                        batchMessage: (batch) => `sync ${batch.length} worldbook(s)`,
+                        onProgress: (done, total, label) => showBusy(done, total, `上传全局世界书 ${label}`, label),
+                        checkItemAtBase: async (item, base, meta) => {
+                            if (meta.exists && meta.sha && meta.sha.toLowerCase() === item.localBlobSha) {
+                                return { action: 'skip', cloudSha: meta.sha };
+                            }
+                            if (meta.exists) {
+                                const cloud = await Gitee.readTextAtBase(base, item.path, meta);
+                                if (cloud && String(item.text) === String(cloud.content)) {
+                                    return { action: 'skip', cloudSha: cloud.sha };
+                                }
+                                return { action: 'upload', text: item.text, expectedSha: meta.sha };
+                            }
+                            return { action: 'upload', text: item.text, expectedSha: null };
+                        },
+                        onItemCommitted: (item, sha) => {
+                            settings.lastCloudSha[item.path] = (typeof sha === 'string' && sha) ? sha : item.localBlobSha;
+                            ok.push(item.name);
+                        },
+                        onItemSkipped: (item, cloudSha) => {
+                            if (cloudSha) settings.lastCloudSha[item.path] = cloudSha;
+                            skipped.push(item.name);
+                        },
+                        onItemFailed: (item, reason) => {
+                            fail.push(item.name);
+                            failReasons.push({ name: item.name, reason });
+                        },
+                        onItemFallbackSingle: async (item) => {
+                            await pushOneSingle(item.name);
+                        },
+                    });
+                }
+            } else {
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    showBusy(i + 1, names.length, `上传全局世界书 ${name}`, name);
+                    await pushOneSingle(name);
                 }
             }
             saveSettingsDebounced();
@@ -176,7 +248,7 @@ export function createWorldbookAdapter(deps) {
                     }
                     ok.push(importName === name ? name : `${name}→另存「${importName}」`);
                 } catch (e) {
-                    recordDiag('worldbook.import', `导入全局世界书失败: ${name}`, e);
+                    recordDiag('worldbook.import', '导入全局世界书失败', e);
                     fail.push(name);
                     failReasons.push({ name, reason: (e && e.message) || String(e) });
                 }
@@ -214,7 +286,7 @@ export function createWorldbookAdapter(deps) {
                     }
                     ok.push(name);
                 } catch (e) {
-                    recordDiag('worldbook.delete', `删除世界书失败(${mode}): ${name}`, e);
+                    recordDiag('worldbook.delete', `删除世界书失败(${mode})`, e);
                     fail.push(name);
                     failReasons.push({ name, reason: (e && e.message) || String(e) });
                 }
@@ -249,7 +321,7 @@ export function createWorldbookAdapter(deps) {
                 }
                 ok.push(name);
             } catch (e) {
-                recordDiag('worldbook.deleteBoth', `双端删除世界书失败: ${name}`, e);
+                recordDiag('worldbook.deleteBoth', '双端删除世界书失败', e);
                 fail.push({ name, reason: (e && e.message) || String(e) });
             }
         }

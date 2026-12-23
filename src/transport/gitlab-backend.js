@@ -1,8 +1,8 @@
 // st-chat-sync / src/transport/gitlab-backend.js
 // Isolated GitLab v4 compatibility adapter (no DOM dependency).
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { bytesToB64, b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.14.0';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.0';
+import { bytesToB64, b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.15.0';
 
 export function createGitLabAdapter({ settings, saveSettingsDebounced, fetchWrapped, evictChatsDirOf }) {
     const baseOf = () => String(settings.server || '').replace(/\/$/, '');

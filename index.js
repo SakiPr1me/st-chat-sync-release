@@ -3,70 +3,70 @@
 // 云端：Gitee Contents API（浏览器直连，CORS 已实测放行）
 
 import { extension_settings, getContext } from '../../../extensions.js';
-import { createSelfUpdater } from './self-update.js?b=0.14.0';
-import { DIAG_MAX, SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, formatDiagReport } from './src/shared/errors.js?b=0.14.0';
+import { createSelfUpdater } from './self-update.js?b=0.15.0';
+import { DIAG_MAX, SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, formatDiagReport, getNetStats, resetNetStats } from './src/shared/errors.js?b=0.15.0';
 import {
     b64Encode, b64Decode, bytesToB64 as __csBytesToB64,
     sha1Bytes, sha1Text, gitBlobSha, jsonStableString,
     safeName as __safeName, stripCardRuntime as __csStripCardRuntime,
     csCfgEncode, csCfgDecode,
-} from './src/shared/codec.js?b=0.14.0';
+} from './src/shared/codec.js?b=0.15.0';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION, DEFAULT_SETTINGS, CONFIG_KEEP_KEYS,
     CS_CF_ADDR_FIXED_EXAMPLE, CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH, initSettings,
-} from './src/shared/state.js?b=0.14.0';
-import { createTransport, __csCfApiMsg, __csCfWriteRetryable } from './src/transport/interface.js?b=0.14.0';
+} from './src/shared/state.js?b=0.15.0';
+import { createTransport, __csCfApiMsg, __csCfWriteRetryable } from './src/transport/interface.js?b=0.15.0';
 import {
     SEG_MIN_MSGS, SEG_TARGET_BYTES,
     manifestPathOf, __csChatStemOf, isChatInternalFileName, classifyChatCloudFile, chatFileBelongsToStem,
     partFileName, splitChatSegmentsBySize, assembleChatText,
     cloudChatLocation, parseCloudChatManifest, parseDeletingChatManifest, planPartialDownload, createChatStorage,
-} from './src/core/chat-storage.js?b=0.14.0';
+} from './src/core/chat-storage.js?b=0.15.0';
 import {
     parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, __csBranchSet, __csBranchMergeInfo, sameMessageSequence,
     __classifyChatDiffCore, classifyChatDiff, __csAdoptCloudGreeting, decideImportMerge,
     mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from './src/core/chat-merge.js?b=0.14.0';
+} from './src/core/chat-merge.js?b=0.15.0';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, cardsPath as __cardsPath,
     entryPath as __entryPath, cardFileOf as __cardFileOf, entryOf as __entryOf,
     entryCloudSha as __entryCloudSha, cardKeyLocal as __cardKeyLocal,
     cardKeyCloud as __cardKeyCloud, cardShaOfB64 as __cardShaOfB64,
     createCardIdentity,
-} from './src/core/card-identity.js?b=0.14.0';
+} from './src/core/card-identity.js?b=0.15.0';
 import {
     UPLOAD_CONCURRENCY, CS_CF_WRITE_CONCURRENCY, csMapLimit,
     createIssueCollector, createSyncEngine,
-} from './src/core/sync-engine.js?b=0.14.0';
+} from './src/core/sync-engine.js?b=0.15.0';
 import {
     __csCaseFileKey, __csValidateNativeWorldbookData, __csValidateNativeWorldbookText,
     __csWorldContentMatchesExpected, createHostWorldbookIO, createWorldbookAdapter, skipLocalWorldbook,
-} from './src/adapters/worldbook.js?b=0.14.0';
+} from './src/adapters/worldbook.js?b=0.15.0';
 import {
     CONFLICT_OVERWRITE, CONFLICT_SAVE_ELSEWHERE, CONFLICT_CANCEL,
     __csCloudChatRevision, __csVerbOf, __csSetStatus, setStatus, createDialogsUi,
-} from './src/ui/dialogs.js?b=0.14.0';
-import { createBranchHudUi } from './src/ui/branch-hud.js?b=0.14.0';
-import { CS_FA_ICONS, __csSvgIcon, createFloatBallUi } from './src/ui/float-ball.js?b=0.14.0';
-import { createPanelUi } from './src/ui/panel.js?b=0.14.0';
+} from './src/ui/dialogs.js?b=0.15.0';
+import { createBranchHudUi } from './src/ui/branch-hud.js?b=0.15.0';
+import { CS_FA_ICONS, __csSvgIcon, createFloatBallUi } from './src/ui/float-ball.js?b=0.15.0';
+import { createPanelUi } from './src/ui/panel.js?b=0.15.0';
 import {
     FULL_ARCHIVE_LATEST, localStamp as __csLocalStamp, csArchiveFeedMeta,
     fullArchiveFp as __fullArchiveFp, fullArchiveRetryable as __fullArchiveRetryable,
     createArchiveBundleAdapter,
-} from './src/adapters/archive-bundle.js?b=0.14.0';
+} from './src/adapters/archive-bundle.js?b=0.15.0';
 import {
     humanBytes, parseSizeStr, fmtPrevText as __fmtPrevText, previewAfterContent,
     createCleanerAdapter,
-} from './src/adapters/cleaner.js?b=0.14.0';
-import { CARD_CHUNK_CHARS, createCharChatAdapter } from './src/adapters/char-chat.js?b=0.14.0';
+} from './src/adapters/cleaner.js?b=0.15.0';
+import { CARD_CHUNK_CHARS, GITHUB_CARD_SINGLE_MAX_BYTES, decodedBase64ByteLength, createCharChatAdapter } from './src/adapters/char-chat.js?b=0.15.0';
 import {
     CONN_PRESET_GROUPS, CONN_NAME_KEY, CONN_SENSITIVE_FIELDS,
     THEME_CLOUD_DIR, REGEX_CLOUD_DIR, USER_CLOUD_DIR,
     EXT_MANIFEST_PATH, EXT_CONFIGS_DIR, EXT_BUNDLES_DIR, TH_SCRIPTS_DIR, API_CLOUD_DIR,
     CONFIG_CHUNK_MAX, _connPresetVisible, stripPresetSensitiveFields, uniqueCfgName,
     applyPersonaRemoval, __extSafeConfig, parseCfgItem, createConfigItemsAdapter,
-} from './src/adapters/config-items.js?b=0.14.0';
+} from './src/adapters/config-items.js?b=0.15.0';
 import { eventSource, event_types, saveSettingsDebounced, saveSettings, saveCharacterDebounced, displayPastChats, openCharacterChat, getRequestHeaders, getCharacters, select_selected_character, setCharacterId, reloadCurrentChat, doNewChat, deleteCharacter, chat_metadata, saveMetadata, scrollChatToBottom, settings as stSettings } from '../../../../script.js';
 // 0.12.23 旧版酒馆兼容(1.13/1.14看不到插件的真凶): importCharacterChat/redisplayChat 在1.14未导出/不存在——
 // 顶层命名导入会让模块链接失败、整个插件静默消失。改命名空间导入+运行时探测降级：旧版能加载，功能优雅降级
@@ -133,7 +133,7 @@ const __transport = createTransport({
     },
 });
 const {
-    GitBackend, CFBackend, CF_NET, Gitee,
+    GitBackend, GitHubBatch, CFBackend, CF_NET, Gitee,
     __csBase, __csCfRoot, __csCfEncPath,
     csIsCF, csBackend, csConfigured, csPlatformName, csBackendLabel, csNetHint,
     csClearCaches, csSwitchBackendReset, csReadBigText, csCfShaOnly,
@@ -215,6 +215,9 @@ function __charChatAdapter() {
             csReleaseBusy: (...a) => __csReleaseBusy(...a),
             showBusy: (...a) => showBusy(...a),
             hideBusy: (...a) => hideBusy(...a),
+            beginBatchProgress: (...a) => beginBatchProgress(...a),
+            updateBatchProgress: (...a) => updateBatchProgress(...a),
+            endBatchProgress: (...a) => endBatchProgress(...a),
             csConfirm: (...a) => csConfirm(...a),
             invalidateSettingsJsonCache: () => __invalidateSettingsJsonCache(),
             resolveUploadConflict: (...a) => resolveUploadConflict(...a),
@@ -374,6 +377,9 @@ function __dialogsUi() {
     }
     return __dialogsUiInst;
 }
+function beginBatchProgress(...a) { return __dialogsUi().beginBatchProgress(...a); }
+function updateBatchProgress(...a) { return __dialogsUi().updateBatchProgress(...a); }
+function endBatchProgress(...a) { return __dialogsUi().endBatchProgress(...a); }
 function showBusy(...a) { return __dialogsUi().showBusy(...a); }
 function hideBusy(...a) { return __dialogsUi().hideBusy(...a); }
 function __csPopup() { return __dialogsUi().__csPopup(); }
@@ -506,7 +512,7 @@ async function __csMarkCloudMsgShaAsync(p) {
         try { const cs = (typeof __cardsNamed === 'function') ? __cardsNamed(charName) : null; avatar = (cs && cs[0] && cs[0].avatar) || (charName + '.png'); } catch { }
         const fp = await __csLocalChatFp(p, localFile, charName, avatar, 'marksync-' + Date.now());
         if (fp && fp.c) { settings.lastCloudMsgSha = settings.lastCloudMsgSha || {}; settings.lastCloudMsgSha[p] = fp.c; if (typeof saveSettingsDebounced === 'function') saveSettingsDebounced(); }
-    } catch (e) { recordDiag('chat.markCloudMsgSha', '异步记录消息级指纹失败: ' + p, e); }
+    } catch (e) { recordDiag('chat.markCloudMsgSha', '异步记录消息级指纹失败', e); }
 }
 
 // ★0.13.55b 徽章判据搬到模块顶层（原在 __renderRoleMultiList 渲染闭包内 ⇒ 不打开面板就没法验数据；
@@ -523,7 +529,7 @@ async function __csMarkCloudMsgShaAsync(p) {
                             try {
                                 const r = await fetch('/api/characters/chats', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ avatar_url: av2 }) });
                                 if (r.ok) { const arr = await r.json(); if (Array.isArray(arr)) for (const x of arr) if (x && x.file_name) map.set(String(x.file_name), x); }
-                            } catch (e) { recordDiag('chat.localChatRow', '读取本地聊天行失败: ' + name2, e); }
+                            } catch (e) { recordDiag('chat.localChatRow', '读取本地聊天行失败', e); }
                             return map;
                         })();
                         try { p0.__t = Date.now(); } catch { }
@@ -553,7 +559,7 @@ async function __csMarkCloudMsgShaAsync(p) {
                                 const msgsT = infoT ? parseJsonlMessages(infoT.text) : null;
                                 const lastT = (msgsT && msgsT.length) ? Date.parse(msgsT[msgsT.length - 1].send_date || '') : NaN;
                                 if (isFinite(lastT) && !(lastT > Number(mem) + 60000)) { __csMarkChatSynced(cpath); try { saveSettingsDebounced(); } catch { } return false; }
-                            } catch (e) { recordDiag('chat.badgeSendDate', '读取本地末楼时间失败: ' + name2, e); }
+                            } catch (e) { recordDiag('chat.badgeSendDate', '读取本地末楼时间失败', e); }
                             // ★0.13.47 指纹复核（治好"陈旧锚点 / 上传后没刷锚点"造成的假「本地新」—— 作者真机就是这形态：
                             //   锚点停在旧时刻 + lastCloudSha 已是云端当前值 + 内容其实一致 ⇒ 主判据恒真、传完还显「本地新」）。
                             //   与上传同口径的本地指纹（双头部 {a,b}）任一 == lastCloudSha ⇒ 判"一致"并**顺手刷新锚点**（自愈，之后走 mtime 快路）；
@@ -580,7 +586,7 @@ async function __csMarkCloudMsgShaAsync(p) {
                             return false;
                         }
                         return true;                                      // 两种口径都不同 ⇒ 本地确实比"我们上次传上去的那份"新
-                    } catch (e) { recordDiag('chat.badgeByMemory', '计算本地新徽章失败: ' + name2, e); return false; }
+                    } catch (e) { recordDiag('chat.badgeByMemory', '计算本地新徽章失败', e); return false; }
                 };
                 try { window.__csBadgeByMemory = __chatLocalNewByMemory; } catch { }   // ★0.13.55 探针直驱用（徽章判据本体；只读不写云）
 
@@ -1220,7 +1226,11 @@ async function autoConnectIfConfigured() {
         __refreshCurRepoLine();
         const st = document.getElementById('cs_testresult');
         if (st) st.textContent = `✅ 已自动连接：${who}`;
-        if (settings.pendingCardOps && typeof settings.pendingCardOps === 'object' && Object.keys(settings.pendingCardOps).length > 0) {
+        const hasPendingCardOps = Boolean(
+            (settings.pendingCardOps && typeof settings.pendingCardOps === 'object' && Object.keys(settings.pendingCardOps).length > 0)
+            || (settings.pendingLegacyMaterializeOps && typeof settings.pendingLegacyMaterializeOps === 'object' && Object.keys(settings.pendingLegacyMaterializeOps).length > 0)
+        );
+        if (hasPendingCardOps) {
             resumePendingCardOps().catch(() => {});
         }
     } catch (e) {
@@ -1338,9 +1348,12 @@ window.__stChatSyncDebug = {
     getCloudChat,
     putCloudChat,
     getCloudChatSmart,
+    mergeCloudChatList,
+    uploadWorldFor: (...a) => __charChatAdapter().__uploadWorldFor(...a),
     planPartialDownload,
     // 0.13.27 抗抖动（测试/调试）：大卡读取器 + 网络旋钮（CF_NET 就是那个对象本身；e2e 用注入假超时）
     cardGetSmart: __cardGetSmart,
+    cardPutSmart: __cardPutSmart,
     cfNetTuning: CF_NET,
     csReadBigText,
     get power_user_ref() { return power_user; }, // QA/调试: 官方导出对象(人设表)
@@ -1379,6 +1392,7 @@ window.__stChatSyncDebug = {
     get cardBind() { return settings.cardBind || {}; },
     get cardPending() { return settings.cardPending || {}; },
     get pendingCardOps() { return settings.pendingCardOps || {}; },
+    get pendingLegacyMaterializeOps() { return settings.pendingLegacyMaterializeOps || {}; },
     resumePendingCardOps,
     get cardMapDbg() { return __cardIdentity.getCardsCache(); },
     cardIdentity: __cardIdentity,
@@ -1447,17 +1461,24 @@ window.__stChatSyncDebug = {
     },
     autoConnectIfConfigured,
     // M2-CF-DBG：e2e 用（快照/恢复连接配置，跑完把副本 restore 回原样，防污染 git 套件）
-    get cfg() { return { backend: settings.backend || '', cfUrl: settings.cfUrl || '', cfKey: settings.cfKey || '', cfName: settings.cfName || '', owner: settings.owner || '', repo: settings.repo || '', token: settings.token || '', server: settings.server || '' }; },
+    get cfg() { return { backend: settings.backend || '', cfUrl: settings.cfUrl || '', cfKey: settings.cfKey || '', cfName: settings.cfName || '', owner: settings.owner || '', repo: settings.repo || '', token: settings.token || '', server: settings.server || '', ghBatchCommit: Boolean(settings.ghBatchCommit) }; },
     applyCfg(o) {
         for (const k of ['backend', 'cfUrl', 'cfKey', 'cfName', 'owner', 'repo', 'token', 'server']) if (o && o[k] !== undefined) settings[k] = o[k];
+        if (o && o.ghBatchCommit !== undefined) settings.ghBatchCommit = Boolean(o.ghBatchCommit);
         csClearCaches();
         saveSettingsDebounced();
         return this.cfg;
     },
+    setGhBatchCommit(v) { settings.ghBatchCommit = Boolean(v); csClearCaches(); saveSettingsDebounced(); return settings.ghBatchCommit; },
+    get ghBatchCommit() { return Boolean(settings.ghBatchCommit); },
     CONFIG_KEEP_KEYS,
     get backendName() { return csPlatformName(); },
-    csCfgEncode, csCfgDecode, csClearCaches, csConfigured, csIsCF, csCfShaOnly, cloudShaMap, CFBackend, GitBackend,
+    cardChunkChars: CARD_CHUNK_CHARS,
+    githubCardSingleMaxBytes: GITHUB_CARD_SINGLE_MAX_BYTES,
+    decodedBase64ByteLength,
+    csCfgEncode, csCfgDecode, csClearCaches, csConfigured, csIsCF, csCfShaOnly, cloudShaMap, CFBackend, GitBackend, GitHubBatch,
     SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, DIAG_MAX, ensurePanel,
+    getNetStats, resetNetStats,
     get selfUpdaterFolder() { return __panelUi().csSelfUpdater?.folder || ''; },
     formatDiagReport: () => formatDiagReport([settings.token, settings.cfKey]),
     buildFullDiagReport,
@@ -1471,6 +1492,9 @@ window.__stChatSyncDebug = {
     get benchSerial() { return Boolean(settings.__benchSerial); },
     // 调试：同步冲突抉择 / 进度条
     resolveUploadConflict,
+    beginBatchProgress,
+    updateBatchProgress,
+    endBatchProgress,
     showBusy,
     hideBusy,
     get busy() { return __syncEngine.isBusy(); },

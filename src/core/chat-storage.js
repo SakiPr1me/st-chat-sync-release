@@ -1,8 +1,9 @@
 // st-chat-sync / src/core/chat-storage.js
 // Adaptive segmented cloud chat storage, manifest validation, syncMap identity mapping, and chat-list maintenance (zero DOM dependency).
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { sha1Text, gitBlobSha } from '../shared/codec.js?b=0.14.0';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.0';
+import { sha1Text, gitBlobSha } from '../shared/codec.js?b=0.15.0';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.0';
 
 export const SEG_MIN_MSGS = 200;
 export const SEG_TARGET_BYTES = 1024 * 1024;
@@ -197,10 +198,11 @@ export function createChatStorage({
         });
     }
 
-    async function readCloudChatSnapshot(chatPath, localMsgLines) {
+    async function readCloudChatSnapshot(chatPath, localMsgLines, opts = {}) {
         const manifestPath = manifestPathOf(chatPath);
-        let mf = await transport.getText(manifestPath);
-        if (!mf) return csReadBigText(chatPath);
+        const readOpts = (opts && opts.allowTreeMiss) ? { allowTreeMiss: true } : undefined;
+        let mf = readOpts ? await transport.getText(manifestPath, readOpts) : await transport.getText(manifestPath);
+        if (!mf) return readOpts ? csReadBigText(chatPath, readOpts) : csReadBigText(chatPath);
         for (let attempt = 0; ; attempt++) {
             try {
                 if (parseDeletingChatManifest(chatPath, mf)) return null;
@@ -235,12 +237,12 @@ export function createChatStorage({
         }
     }
 
-    async function getCloudChat(chatPath) {
-        return readCloudChatSnapshot(chatPath);
+    async function getCloudChat(chatPath, opts) {
+        return readCloudChatSnapshot(chatPath, undefined, opts);
     }
 
-    async function getCloudChatSmart(chatPath, localMsgLines) {
-        return readCloudChatSnapshot(chatPath, localMsgLines);
+    async function getCloudChatSmart(chatPath, localMsgLines, opts) {
+        return readCloudChatSnapshot(chatPath, localMsgLines, opts);
     }
 
     async function isReusableCloudText(filePath, expectedText, expectedTextSha) {
@@ -283,6 +285,143 @@ export function createChatStorage({
         const conflict = () => new SyncError(`云端聊天「${stem}」刚被另一台设备更新，请重新同步以比较两边的新内容`, {
             category: 'conflict', path: chatPath,
         });
+
+        // Stage 3: GitHub Git Data API atomic per-chat commit (new parts + meta + manifest + superseded GC in 1 commit).
+        // Pinned to ONE explicit baseCommitSha with full preconditions on manifest, legacy .jsonl, and createOnly new paths.
+        if (
+            typeof transport.isBatchCommitEnabled === 'function'
+            && transport.isBatchCommitEnabled()
+            && typeof transport.captureBatchBase === 'function'
+            && typeof transport.commitBatch === 'function'
+        ) {
+            let useSingleFallback = false;
+            for (let batchAttempt = 0; batchAttempt < 2; batchAttempt++) {
+                const base = await transport.captureBatchBase();
+                if (!base || base.disabled || base.emptyRepo) {
+                    useSingleFallback = true;
+                    break;
+                }
+                const prevMeta = await transport.getMetaAtBase(base, manifestPath);
+                const previousAtBase = prevMeta.exists ? await transport.readTextAtBase(base, manifestPath, prevMeta) : null;
+                const prevTombstoneAtBase = previousAtBase ? parseDeletingChatManifest(chatPath, previousAtBase) : null;
+                if (prevTombstoneAtBase) {
+                    if (expectedCloud !== undefined && expectedCloud !== null) throw conflict();
+                } else if (expectedCloud !== undefined && (previousAtBase?.content ?? null) !== (expectedCloud?.manifestText ?? null)) {
+                    throw conflict();
+                }
+                const oldManifestAtBase = (previousAtBase && !prevTombstoneAtBase) ? parseCloudChatManifest(chatPath, previousAtBase) : null;
+                const legacyMetaAtBase = !previousAtBase ? await transport.getMetaAtBase(base, chatPath) : { exists: false, sha: null };
+                const legacyShaAtBase = legacyMetaAtBase.exists ? legacyMetaAtBase.sha : null;
+                if (expectedCloud !== undefined && !previousAtBase && legacyShaAtBase !== (expectedCloud?.sha ?? null)) {
+                    throw conflict();
+                }
+
+                const stamp = `${Date.now()}${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`;
+                const segs = splitChatSegmentsBySize(msgLines, segTargetBytes);
+                const parts = [];
+                const batchFiles = [];
+                const preconditions = [
+                    { path: manifestPath, expectedSha: previousAtBase ? previousAtBase.sha : null },
+                ];
+                if (!previousAtBase) {
+                    preconditions.push({ path: chatPath, expectedSha: legacyShaAtBase });
+                }
+
+                const isReusableAtBase = async (filePath, expectedText, expectedSha) => {
+                    try {
+                        const fm = await transport.getMetaAtBase(base, filePath);
+                        if (!fm.exists) return false;
+                        const ft = await transport.readTextAtBase(base, filePath, fm);
+                        if (!ft || typeof ft.content !== 'string') return false;
+                        return (await sha1Text(ft.content)) === expectedSha && ft.content === expectedText;
+                    } catch {
+                        return false;
+                    }
+                };
+
+                let start = 0;
+                for (const [i, segment] of segs.entries()) {
+                    const text = segment.join('\n');
+                    const sha = await sha1Text(text);
+                    const old = oldManifestAtBase?.parts[i];
+                    let reusable = false;
+                    if (old && old.sha === sha && old.file) {
+                        reusable = await isReusableAtBase(old.file, text, sha);
+                    }
+                    const file = reusable ? old.file : `${dir}${partFileName(stem, i, stamp)}`;
+                    if (!reusable) {
+                        batchFiles.push({ path: file, kind: 'text', content: text });
+                        preconditions.push({ path: file, expectedSha: null });
+                    }
+                    parts.push({ file, start, count: segment.length, sha });
+                    start += segment.length;
+                }
+                const metaText = JSON.stringify(header);
+                const metaSha = await sha1Text(metaText);
+                let sameMeta = Boolean(oldManifestAtBase?.metaSha === metaSha && oldManifestAtBase.metaFile);
+                if (sameMeta) {
+                    sameMeta = await isReusableAtBase(dir + oldManifestAtBase.metaFile, metaText, metaSha);
+                }
+                const metaFile = sameMeta ? oldManifestAtBase.metaFile : `${stem}.meta.${stamp}.json`;
+                if (!sameMeta) {
+                    batchFiles.push({ path: dir + metaFile, kind: 'text', content: metaText });
+                    preconditions.push({ path: dir + metaFile, expectedSha: null });
+                }
+                const manifest = { v: 3, parts, total: msgLines.length, metaFile, metaSha, mtime: new Date().toISOString() };
+                batchFiles.push({ path: manifestPath, kind: 'text', content: JSON.stringify(manifest, null, 2) });
+
+                // Atomically garbage-collect superseded parts/meta from oldManifest in the same commit.
+                const used = new Set([...parts.map((part) => part.file), dir + metaFile]);
+                const oldFiles = (oldManifestAtBase?.parts || []).map((part) => part.file);
+                if (oldManifestAtBase?.metaFile) oldFiles.push(dir + oldManifestAtBase.metaFile);
+                for (const oldFile of oldFiles) {
+                    if (used.has(oldFile)) continue;
+                    batchFiles.push({ path: oldFile, kind: 'delete' });
+                }
+
+                try {
+                    const res = await transport.commitBatch({
+                        baseSnapshot: base,
+                        message: `${message} (atomic chat)`,
+                        files: batchFiles,
+                        preconditions,
+                        allowLargeSingleObject: true,
+                    });
+                    if (res && res.applied) {
+                        return (res.fileShas && res.fileShas[manifestPath]) || '';
+                    }
+                } catch (batchErr) {
+                    if (batchErr && (batchErr.code === 'BATCH_EMPTY_REPO' || batchErr.code === 'BATCH_DISABLED' || batchErr.code === 'BATCH_LIMIT_EXCEEDED')) {
+                        useSingleFallback = true;
+                        break;
+                    }
+                    if (isBatchAmbiguousError(batchErr)) {
+                        throw batchErr;
+                    }
+                    if (isBatchFallbackableError(batchErr)) {
+                        // Rule 3, 4, 5: Never rebase! Re-read fresh manifestPath & legacy; if either changed => conflict immediately.
+                        const freshMan = await transport.getText(manifestPath);
+                        const freshManSame = (freshMan?.content ?? null) === (previousAtBase?.content ?? null)
+                            && (freshMan?.sha ?? null) === (previousAtBase?.sha ?? null);
+                        let freshLegacySame = true;
+                        if (!previousAtBase) {
+                            const freshLegacy = await csCfShaOnly(chatPath, () => transport.getText(chatPath));
+                            freshLegacySame = (freshLegacy?.sha ?? null) === legacyShaAtBase;
+                        }
+                        if (!freshManSame || !freshLegacySame || batchAttempt >= 1) {
+                            throw conflict();
+                        }
+                        // Unrelated file moved HEAD while this chat remained strictly untouched: replan from fresh base once.
+                        continue;
+                    }
+                    throw batchErr;
+                }
+            }
+            if (!useSingleFallback) {
+                throw conflict();
+            }
+        }
+
         const previous = await transport.getText(manifestPath);
         const prevTombstone = previous ? parseDeletingChatManifest(chatPath, previous) : null;
         if (prevTombstone) {
@@ -347,7 +486,7 @@ export function createChatStorage({
                 const old = await csCfShaOnly(file, () => transport.getText(file));
                 if (old) await transport.deleteFile(file, old.sha, 'clean previous chat segment');
             } catch (error) {
-                recordDiag('warn', 'chat-gc', '已提交聊天，旧分段稍后可清理: ' + String(error && error.message || error), { file });
+                recordDiag('warn', 'chat-gc', '已提交聊天，旧分段稍后可清理', { file, error: String((error && error.message) || error) });
                 try { console.warn('[chat-sync] 已提交聊天，旧分段稍后可清理', error); } catch { }
             }
         }
@@ -374,7 +513,7 @@ export function createChatStorage({
                 await transport.deleteFile(e.path, e.sha, 'clean segment file ' + e.name);
             }
         } catch (e) {
-            recordDiag('warn', 'chat-gc', '清理分段文件失败: ' + String(e && e.message || e), { chatPath });
+            recordDiag('warn', 'chat-gc', '清理分段文件失败', { chatPath, error: String((e && e.message) || e) });
             try { console.warn('[chat-sync] 清理分段文件失败', e); } catch { }
         }
     }
@@ -434,7 +573,7 @@ export function createChatStorage({
     async function mergeCloudChatList(charName, names) {
         if (!charName || !names.length) return;
         const path = `sync/${charName}/chat-list.json`;
-        let current = await transport.getText(path);
+        let current = await transport.getText(path, { allowTreeMiss: true });
         for (let attempt = 0; ; attempt++) {
             const prior = current ? JSON.parse(current.content) : {};
             if (current && !Array.isArray(prior?.files)) {
@@ -473,7 +612,7 @@ export function createChatStorage({
                 const card = await getCardIdForAvatar(charName, avatar);
                 if (card) await setChatOwner(charName, cloudName, card);
             } catch (error) {
-                recordDiag('warn', 'chat-owner', '记录聊天归属失败: ' + String(error && error.message || error), { charName, cloudName });
+                recordDiag('warn', 'chat-owner', '记录聊天归属失败', { error: String((error && error.message) || error) });
                 try { console.warn('[chat-sync] 记录聊天归属失败', error); } catch { }
             }
         }

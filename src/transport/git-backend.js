@@ -1,9 +1,13 @@
 // st-chat-sync / src/transport/git-backend.js
 // First-class GitHub + Gitee backend (delegates GitLab v4 calls to isolated gitlab-backend.js; zero DOM dependency).
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.14.0';
-import { b64Encode, b64Decode } from '../shared/codec.js?b=0.14.0';
-import { createGitLabAdapter } from './gitlab-backend.js?b=0.14.0';
+import { SyncError, recordDiag, recordNetStat, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.0';
+import { b64Encode, b64Decode } from '../shared/codec.js?b=0.15.0';
+import { createGitLabAdapter } from './gitlab-backend.js?b=0.15.0';
+
+export const GH_TREE_FRESH_TTL_MS = 15000;
+export const GH_TREE_LIST_TTL_MS = 300000;
+export const GH_TREE_BACKOFF_MS = 30000;
 
 export function createGitBackend({
     settings,
@@ -15,13 +19,29 @@ export function createGitBackend({
     evictChatsDirOf,
     getGhTreeCache,
     setGhTreeCache,
+    getGhTreeEpoch,
+    bumpGhTreeEpoch,
 }) {
+    let __localGhTreeEpoch = 0;
+    const readGhTreeEpoch = () => (typeof getGhTreeEpoch === 'function' ? getGhTreeEpoch() : __localGhTreeEpoch);
+    const nextGhTreeEpoch = () => (typeof bumpGhTreeEpoch === 'function' ? bumpGhTreeEpoch() : (++__localGhTreeEpoch));
     const secrets = () => [settings.token];
+    const bodyBytes = (b) => (typeof b === 'string' ? b.length : ((b && Number(b.byteLength)) || 0));
+    const respBytes = (r) => {
+        try { return Number(r && r.headers && r.headers.get && r.headers.get('content-length')) || 0; }
+        catch { return 0; }
+    };
 
     async function fetchWrapped(url, opts) {
+        const method = (opts && opts.method) || 'GET';
+        const upBytes = bodyBytes(opts && opts.body);
+        const t0 = Date.now();
         try {
-            return await fetch(url, opts);
+            const res = await fetch(url, opts);
+            recordNetStat({ method, status: res && res.status, upBytes, downBytes: respBytes(res), ms: Date.now() - t0 });
+            return res;
         } catch (e) {
+            recordNetStat({ method, status: 0, upBytes, downBytes: 0, ms: Date.now() - t0, networkError: true });
             const raw = String((e && e.message) || e).replace(/\s+/g, ' ').slice(0, 60);
             const plat = (typeof getPlatformName === 'function') ? getPlatformName() : '云端';
             if (e && e.name === 'AbortError') {
@@ -129,9 +149,9 @@ export function createGitBackend({
                     category: 'auth', status: 403, path,
                 });
             }
-            if (n === 409) {
-                return new SyncError('云端文件冲突（409）· ' + (txt || '已被另一端更新') + (path ? '（' + path + '）' : ''), {
-                    category: 'conflict', status: 409, path,
+            if (n === 409 || (n === 422 && /\\?"?sha\\?"?\s*wasn't supplied|sha.*(?:not|doesn't).*match|already exists/i.test(txt))) {
+                return new SyncError(`云端文件冲突（${n}）· ` + (txt || '已被另一端更新') + (path ? '（' + path + '）' : ''), {
+                    category: 'conflict', status: n, path,
                 });
             }
             if (n === 429) {
@@ -161,15 +181,25 @@ export function createGitBackend({
         fetchWrapped,
         async req(path, opts = {}) {
             const method = opts.method || 'GET';
-            const timeout = opts.timeout || 45000;
+            const upBytes = bodyBytes(opts.body);
+            const timeout = opts.timeout || (upBytes > 2 * 1024 * 1024 ? 180000 : 45000);
             const url = opts.absUrl
                 ? String(opts.absUrl)
                 : `${this.url(path)}${this.isGithub() || this.isGitlab() ? '' : '?access_token=' + encodeURIComponent(settings.token)}${this.isGithub() || this.isGitlab() ? '' : '&_=' + Date.now()}`;
-            const doFetch = () => {
+            const doFetch = async () => {
                 const ctl = new AbortController();
                 const timer = setTimeout(() => ctl.abort(), timeout);
-                return fetch(url, { method, headers: this.auth(), body: opts.body, cache: 'no-store', signal: ctl.signal })
-                    .finally(() => clearTimeout(timer));
+                const t0 = Date.now();
+                try {
+                    const res = await fetch(url, { method, headers: this.auth(), body: opts.body, cache: 'no-store', signal: ctl.signal });
+                    recordNetStat({ method, status: res && res.status, upBytes, downBytes: respBytes(res), ms: Date.now() - t0 });
+                    return res;
+                } catch (e) {
+                    recordNetStat({ method, status: 0, upBytes, downBytes: 0, ms: Date.now() - t0, networkError: true });
+                    throw e;
+                } finally {
+                    clearTimeout(timer);
+                }
             };
             const maxTry = (method === 'GET' && !opts.noRetry) ? 3 : 1;
             let r = null, lastErr = null;
@@ -189,6 +219,7 @@ export function createGitBackend({
                 await new Promise((rs) => setTimeout(rs, Math.max(600, w)));
             }
             if (!r) {
+                if (this.isGithub() && method !== 'GET') this.invalidateGhTree();
                 const er = (lastErr && lastErr.name === 'AbortError')
                     ? new SyncError('请求超时（' + Math.round(timeout / 1000) + ' 秒）· 网络慢或云端文件多 · 稍后再点一次；反复超时点「连接」自查', {
                         category: 'network', retryable: true, path, csNetErr: true, cause: lastErr,
@@ -201,6 +232,9 @@ export function createGitBackend({
             }
             this.captureQuota(r);
             if (!r.ok && r.status !== 404) {
+                if (!opts.noInvalidateTree && this.isGithub() && (r.status === 409 || r.status === 422 || r.status >= 500 || r.status === 401 || r.status === 403)) {
+                    this.invalidateGhTree();
+                }
                 const txt = await r.clone().text().catch(() => '');
                 const er = this.errOf(r, path, txt);
                 recordDiag('warn', 'git-http', er.message, { method, status: r.status, path }, secrets());
@@ -214,9 +248,90 @@ export function createGitBackend({
             }
             return r;
         },
-        async getText(path) {
+        ghRepoKey() {
+            return `${this.base}|${String(settings.owner || '').trim()}|${String(settings.repo || '').trim()}`;
+        },
+        invalidateGhTree(extra = {}) {
+            const ep = nextGhTreeEpoch();
+            setGhTreeCache({
+                ts: 0,
+                arr: null,
+                complete: false,
+                truncated: Boolean(extra && extra.truncated),
+                repoKey: extra && extra.repoKey ? String(extra.repoKey) : '',
+                pathMap: null,
+                backoffUntil: Number(extra && extra.backoffUntil) || 0,
+                epoch: ep,
+            });
+            return ep;
+        },
+        ghTreeLookupFresh(path) {
+            if (!this.isGithub()) return { usable: false };
+            const cur = getGhTreeCache();
+            const now = Date.now();
+            const age = cur ? (now - Number(cur.ts)) : NaN;
+            if (
+                !cur
+                || !Array.isArray(cur.arr)
+                || cur.complete !== true
+                || cur.truncated !== false
+                || cur.epoch !== readGhTreeEpoch()
+                || cur.repoKey !== this.ghRepoKey()
+                || !Number.isFinite(age)
+                || age < 0
+                || age >= GH_TREE_FRESH_TTL_MS
+            ) {
+                return { usable: false };
+            }
+            const norm = String(path || '').replace(/^\/+/, '');
+            if (!norm) return { usable: false };
+            const entry = cur.pathMap instanceof Map
+                ? cur.pathMap.get(norm)
+                : cur.arr.find((e) => e && String(e.path || '') === norm);
+            if (entry) {
+                if (entry.type !== 'blob') return { usable: false };
+                return { usable: true, exists: true, entry };
+            }
+            return { usable: true, exists: false, entry: null };
+        },
+        async warmGhTree(opts = {}) {
+            if (!this.isGithub()) return null;
+            const fresh = Boolean(opts && opts.fresh);
+            const cur = getGhTreeCache();
+            const now = Date.now();
+            const repoKey = this.ghRepoKey();
+            const age = cur ? (now - Number(cur.ts)) : NaN;
+            if (!fresh && cur && cur.repoKey === repoKey && cur.epoch === readGhTreeEpoch()) {
+                if (cur.arr && cur.complete === true && cur.truncated === false && Number.isFinite(age) && age >= 0 && age < GH_TREE_FRESH_TTL_MS) {
+                    return cur.arr;
+                }
+                if (cur.backoffUntil && now < cur.backoffUntil) {
+                    return null;
+                }
+            }
+            return await this.ghTree({ fresh: true });
+        },
+        async getMeta(path, opts = {}) {
+            if (!this.isGithub()) return null;
+            if (opts && opts.allowTreeMiss) {
+                const hit = this.ghTreeLookupFresh(path);
+                if (hit.usable && !hit.exists) return null;
+                if (hit.usable && hit.exists && opts.allowTreeSha && hit.entry && /^[0-9a-f]{40}$/i.test(String(hit.entry.sha || ''))) {
+                    return { sha: hit.entry.sha, size: Number(hit.entry.size) || 0 };
+                }
+            }
+            const j = await this._ghContentsGet(path);
+            if (!j) return null;
+            if (!j.sha) throw new SyncError('GitHub 返回的文件信息不完整：' + path, { category: 'integrity', path });
+            return { sha: j.sha, size: Number(j.size) || 0 };
+        },
+        async getText(path, opts = {}) {
             if (this.isGitlab()) return gitlab.getText(path);
             if (this.isGithub()) {
+                if (opts && opts.allowTreeMiss) {
+                    const hit = this.ghTreeLookupFresh(path);
+                    if (hit.usable && !hit.exists) return null;
+                }
                 const j = await this._ghContentsGet(path);
                 if (!j) return null;
                 const b64 = await this.githubFileBase64(path, j);
@@ -228,9 +343,13 @@ export function createGitBackend({
             if (!j || typeof j !== 'object' || Array.isArray(j) || j.content === undefined) return null;
             return { content: b64Decode(j.content), sha: j.sha };
         },
-        async getBase64(path) {
+        async getBase64(path, opts = {}) {
             if (this.isGitlab()) return gitlab.getBase64(path);
             if (this.isGithub()) {
+                if (opts && opts.allowTreeMiss) {
+                    const hit = this.ghTreeLookupFresh(path);
+                    if (hit.usable && !hit.exists) return null;
+                }
                 const j = await this._ghContentsGet(path);
                 if (!j) return null;
                 return { b64: await this.githubFileBase64(path, j), sha: j.sha };
@@ -246,7 +365,8 @@ export function createGitBackend({
             if (entry.size === 0 && entry.content === '') return '';
             if (typeof entry.content === 'string' && entry.content && entry.encoding === 'base64') return entry.content;
             const url = `${this.base}/repos/${settings.owner}/${settings.repo}/git/blobs/${encodeURIComponent(entry.sha)}`;
-            const response = await this.req(path, { absUrl: url });
+            const blobTimeout = Number(entry.size) > 2 * 1024 * 1024 ? 180000 : 45000;
+            const response = await this.req(path, { absUrl: url, timeout: blobTimeout });
             if (!response.ok) throw new SyncError(`GitHub 大文件读取失败（HTTP ${response.status}）：${path}`, { category: 'network', status: response.status, path });
             const blob = await response.json().catch(() => null);
             if (blob?.encoding !== 'base64' || typeof blob.content !== 'string' || (!blob.content && blob.size !== 0)) {
@@ -276,7 +396,7 @@ export function createGitBackend({
             const r = await this.req(path, { method, body: JSON.stringify(body), noRetry: true });
             const j = await r.json().catch(() => null);
             const newSha = j && j.content ? j.content.sha : (j && j.sha ? j.sha : undefined);
-            if (!newSha) throw new SyncError('云端写入未返回文件确认（SHA 缺失）：' + path, { category: 'integrity', status: r.status, path });
+            if (!newSha) throw new SyncError('云端写入未返回保存校验值：' + path, { category: 'integrity', status: r.status, path });
             this.ghTreePatch(path, newSha);
             if (typeof evictChatsDirOf === 'function') evictChatsDirOf(path);
             return newSha;
@@ -289,35 +409,97 @@ export function createGitBackend({
             const r = await this.req(path, { method, body: JSON.stringify(body), noRetry: true });
             const j = await r.json().catch(() => null);
             const newSha = j && j.content ? j.content.sha : (j && j.sha ? j.sha : undefined);
-            if (!newSha) throw new SyncError('云端写入未返回文件确认（SHA 缺失）：' + path, { category: 'integrity', status: r.status, path });
+            if (!newSha) throw new SyncError('云端写入未返回保存校验值：' + path, { category: 'integrity', status: r.status, path });
             this.ghTreePatch(path, newSha);
             if (typeof evictChatsDirOf === 'function') evictChatsDirOf(path);
             return newSha;
         },
-        async listDir(path) {
-            const arr = await this.listEntries(path);
+        async listDir(path, opts = {}) {
+            const arr = await this.listEntries(path, opts);
             return arr.filter((x) => x.type === 'dir').map((x) => x.name);
         },
-        async ghTree() {
-            const now = Date.now();
+        async ghTree(opts = {}) {
+            const startedAt = Date.now();
+            const fresh = Boolean(opts && opts.fresh);
+            const repoKey = this.ghRepoKey();
             const cur = getGhTreeCache();
-            if (cur && cur.arr && now - cur.ts < 300000) return cur.arr;
+            const curAge = cur ? (startedAt - Number(cur.ts)) : NaN;
+            if (!fresh && cur && cur.repoKey === repoKey && cur.epoch === readGhTreeEpoch()) {
+                if (cur.arr && cur.complete === true && cur.truncated === false && Number.isFinite(curAge) && curAge >= 0 && curAge < GH_TREE_LIST_TTL_MS) {
+                    return cur.arr;
+                }
+                if (cur.backoffUntil && startedAt < cur.backoffUntil) return null;
+            }
+            const reqEpoch = nextGhTreeEpoch();
+            const isStillCurrent = () => (reqEpoch === readGhTreeEpoch() && this.ghRepoKey() === repoKey);
             try {
                 const url = `${this.base}/repos/${settings.owner}/${settings.repo}/git/trees/HEAD?recursive=1`;
-                const r = await this.req('', { absUrl: url });
-                if (!r.ok) return null;
+                const r = await this.req('', { absUrl: url, noInvalidateTree: true });
+                if (!isStillCurrent()) return null;
+                if (!r.ok) {
+                    this.invalidateGhTree({ repoKey, backoffUntil: 0 });
+                    return null;
+                }
                 const j = await r.json().catch(() => null);
-                if (!j || !Array.isArray(j.tree)) return null;
-                if (j.truncated) return null;
-                setGhTreeCache({ ts: now, arr: j.tree });
+                if (!isStillCurrent()) return null;
+                // 严格准入：必须显式声明 truncated === false 且 tree 结构合法，任何缺标志/截断/畸形项一律拒收并回源！
+                if (!j || typeof j !== 'object' || Array.isArray(j) || !Array.isArray(j.tree)) {
+                    this.invalidateGhTree({ repoKey, backoffUntil: Date.now() + GH_TREE_BACKOFF_MS });
+                    return null;
+                }
+                if (j.truncated !== false) {
+                    const isTrunc = j.truncated === true;
+                    this.invalidateGhTree({ repoKey, truncated: isTrunc, backoffUntil: Date.now() + GH_TREE_BACKOFF_MS });
+                    recordDiag('info', 'gh-tree', isTrunc ? 'GitHub 目录树已截断，已回退普通目录接口' : 'GitHub 目录树缺少完整标志，已回退普通目录接口', { truncated: isTrunc }, secrets());
+                    return null;
+                }
+                const pathMap = new Map();
+                for (const item of j.tree) {
+                    if (!item || typeof item !== 'object' || typeof item.path !== 'string' || !item.path) {
+                        this.invalidateGhTree({ repoKey, backoffUntil: Date.now() + GH_TREE_BACKOFF_MS });
+                        return null;
+                    }
+                    if (item.type !== 'blob' && item.type !== 'tree' && item.type !== 'commit') {
+                        this.invalidateGhTree({ repoKey, backoffUntil: Date.now() + GH_TREE_BACKOFF_MS });
+                        return null;
+                    }
+                    if (item.type === 'blob' && (typeof item.sha !== 'string' || !item.sha)) {
+                        this.invalidateGhTree({ repoKey, backoffUntil: Date.now() + GH_TREE_BACKOFF_MS });
+                        return null;
+                    }
+                    pathMap.set(item.path, item);
+                }
+                if (!isStillCurrent()) return null;
+                const finishedAt = Date.now();
+                // 拒绝异常时钟回退或已超过列表有效期的极端慢响应；按请求发起时间 startedAt 记录快照新鲜度（慢响应自动过期）
+                if (!Number.isFinite(finishedAt) || finishedAt < startedAt || (finishedAt - startedAt) >= GH_TREE_LIST_TTL_MS) {
+                    this.invalidateGhTree({ repoKey, backoffUntil: 0 });
+                    return null;
+                }
+                setGhTreeCache({
+                    ts: startedAt,
+                    arr: j.tree,
+                    complete: true,
+                    truncated: false,
+                    repoKey,
+                    pathMap,
+                    backoffUntil: 0,
+                    epoch: reqEpoch,
+                });
                 return j.tree;
             } catch (e) {
-                recordDiag('info', 'gh-tree', 'git tree fallback to contents API: ' + String(e && e.message || e), null, secrets());
+                if (isStillCurrent()) {
+                    const status = Number((e && e.status) || 0);
+                    // 空仓库（409/404）不设长退避，首次写入后即可生效；其它故障设短期退避并立即回退普通 Contents API
+                    const backoffUntil = (status === 409 || status === 404) ? 0 : (Date.now() + GH_TREE_BACKOFF_MS);
+                    this.invalidateGhTree({ repoKey, backoffUntil });
+                }
+                recordDiag('info', 'gh-tree', 'GitHub 目录树不可用，已回退普通目录接口', extractSafeErrorMeta(e), secrets());
                 return null;
             }
         },
-        async ghListFromTree(dir) {
-            const tree = await this.ghTree();
+        async ghListFromTree(dir, opts = {}) {
+            const tree = await this.ghTree(opts);
             if (!tree) return null;
             const d = String(dir || '').replace(/^\/+|\/+$/g, '');
             const pre = d ? d + '/' : '';
@@ -345,33 +527,59 @@ export function createGitBackend({
         },
         ghTreePatch(path, sha) {
             try {
+                // 每次成功写入均递增代次，使此前所有在途旧目录树请求自动失效、不得回填或返回！
+                const prevEpoch = readGhTreeEpoch();
+                const newEpoch = nextGhTreeEpoch();
                 const c = getGhTreeCache();
-                if (!c || !Array.isArray(c.arr) || !path) return;
+                if (!c || !Array.isArray(c.arr) || c.complete !== true || c.truncated !== false || c.epoch !== prevEpoch || c.repoKey !== this.ghRepoKey() || !path) return;
                 const p = String(path).replace(/^\/+/, '');
-                const hit = c.arr.find((e) => e.path === p);
-                if (hit) { if (sha) hit.sha = sha; }
-                else c.arr.push({ path: p, mode: '100644', type: 'blob', sha: sha || '' });
+                let hit = c.pathMap instanceof Map ? c.pathMap.get(p) : c.arr.find((e) => e.path === p);
+                if (hit) {
+                    if (sha) hit.sha = sha;
+                    hit.type = 'blob';
+                } else {
+                    hit = { path: p, mode: '100644', type: 'blob', sha: sha || '' };
+                    c.arr.push(hit);
+                    if (c.pathMap instanceof Map) c.pathMap.set(p, hit);
+                }
                 const segs = p.split('/');
                 let acc = '';
                 for (let i = 0; i < segs.length - 1; i++) {
                     acc = acc ? acc + '/' + segs[i] : segs[i];
-                    if (!c.arr.some((e) => e.path === acc && e.type === 'tree')) {
-                        c.arr.push({ path: acc, mode: '040000', type: 'tree', sha: '' });
+                    const hasDir = c.pathMap instanceof Map
+                        ? Boolean(c.pathMap.get(acc))
+                        : c.arr.some((e) => e.path === acc && e.type === 'tree');
+                    if (!hasDir) {
+                        const dirNode = { path: acc, mode: '040000', type: 'tree', sha: '' };
+                        c.arr.push(dirNode);
+                        if (c.pathMap instanceof Map) c.pathMap.set(acc, dirNode);
                     }
                 }
+                c.epoch = newEpoch;
             } catch { /* non-critical cache patch */ }
         },
         ghTreeDrop(path) {
             try {
+                const prevEpoch = readGhTreeEpoch();
+                const newEpoch = nextGhTreeEpoch();
                 const c = getGhTreeCache();
-                if (!c || !Array.isArray(c.arr) || !path) return;
+                if (!c || !Array.isArray(c.arr) || c.epoch !== prevEpoch || !path) return;
                 const p = String(path).replace(/^\/+/, '');
                 c.arr = c.arr.filter((e) => !(e.path === p || String(e.path).startsWith(p + '/')));
+                if (c.pathMap instanceof Map) {
+                    c.pathMap.delete(p);
+                    const pre = p + '/';
+                    for (const k of Array.from(c.pathMap.keys())) {
+                        if (k.startsWith(pre)) c.pathMap.delete(k);
+                    }
+                }
+                c.epoch = newEpoch;
             } catch { /* non-critical cache drop */ }
         },
-        async listEntries(path) {
-            if (this.isGitlab()) return gitlab.listEntries(path);
-            if (this.isGithub()) {
+        async listEntries(path, opts = {}) {
+            if (this.isGitlab()) return gitlab.listEntries(path, opts);
+            const fresh = Boolean(opts && opts.fresh);
+            if (this.isGithub() && !fresh) {
                 const arr = await this.ghListFromTree(path).catch(() => null);
                 if (arr) return arr;
             }
@@ -429,6 +637,9 @@ export function createGitBackend({
             let r;
             try {
                 r = await this.fetchWrapped(url, { ...fetchOpts, signal: ctl.signal });
+            } catch (delNetErr) {
+                if (isGh) this.invalidateGhTree();
+                throw delNetErr;
             } finally {
                 clearTimeout(timer);
             }
@@ -438,6 +649,7 @@ export function createGitBackend({
                 return;
             }
             if (!r.ok) {
+                if (isGh) this.invalidateGhTree();
                 const txt = await r.text().catch(() => '');
                 const er = this.errOf(r, path, txt);
                 recordDiag('warn', 'git-del', er.message, { status: r.status, path }, secrets());

@@ -1,9 +1,10 @@
 // st-chat-sync / src/transport/interface.js
 // Unified backend router, directory/tree caches, and Gitee compatibility facade (zero DOM dependency).
 
-import { recordDiag } from '../shared/errors.js?b=0.14.0';
-import { createGitBackend } from './git-backend.js?b=0.14.0';
-import { createCFBackend, CF_NET, __csCfApiMsg, __csCfWriteRetryable } from './cf-backend.js?b=0.14.0';
+import { recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.0';
+import { createGitBackend } from './git-backend.js?b=0.15.0';
+import { createGitHubBatchPublisher } from './github-batch.js?b=0.15.0';
+import { createCFBackend, CF_NET, __csCfApiMsg, __csCfWriteRetryable } from './cf-backend.js?b=0.15.0';
 
 export { CF_NET, __csCfApiMsg, __csCfWriteRetryable };
 
@@ -15,7 +16,8 @@ export function createTransport({
     onExtraClearCaches,
 }) {
     const __dirEntryCache = {};
-    let __ghTreeCache = { ts: 0, arr: null };
+    let __ghTreeEpoch = 0;
+    let __ghTreeCache = { ts: 0, arr: null, complete: false, truncated: false, repoKey: '', pathMap: null, backoffUntil: 0, epoch: 0 };
 
     function __csCfRoot() { return String(settings.cfUrl || '').trim().replace(/\/+$/, ''); }
     function __csCfEncPath(p) { return String(p).split('/').map(encodeURIComponent).join('/'); }
@@ -78,6 +80,8 @@ export function createTransport({
         evictChatsDirOf: __evictChatsDirOf,
         getGhTreeCache: () => __ghTreeCache,
         setGhTreeCache: (v) => { __ghTreeCache = v; },
+        getGhTreeEpoch: () => __ghTreeEpoch,
+        bumpGhTreeEpoch: () => { __ghTreeEpoch += 1; return __ghTreeEpoch; },
     });
 
     const CFBackend = createCFBackend({
@@ -88,16 +92,25 @@ export function createTransport({
         onDbQueries,
     });
 
+    const GitHubBatch = createGitHubBatchPublisher({
+        settings,
+        gitBackend: GitBackend,
+        evictChatsDirOf: __evictChatsDirOf,
+    });
+
     function csBackend() { return csIsCF() ? CFBackend : GitBackend; }
 
     // Mutable facade preserving full compatibility with existing callers & window.__stChatSyncDebug.Gitee stubs.
+    const __defaultGetBase64 = (...a) => csBackend().getBase64(...a);
+    const __defaultGetMeta = (...a) => (csBackend().getMeta ? csBackend().getMeta(...a) : null);
     const Gitee = {
         get base() { return csBackend().base; },
         isGithub() { return !csIsCF() && GitBackend.isGithub(); },
         isGitlab() { return !csIsCF() && GitBackend.isGitlab(); },
         isCf() { return csIsCF(); },
         getText: (...a) => csBackend().getText(...a),
-        getBase64: (...a) => csBackend().getBase64(...a),
+        getBase64: __defaultGetBase64,
+        getMeta: __defaultGetMeta,
         putText: (...a) => csBackend().putText(...a),
         putBase64: (...a) => csBackend().putBase64(...a),
         listDir: (...a) => csBackend().listDir(...a),
@@ -107,23 +120,41 @@ export function createTransport({
         history: (...a) => csBackend().history(...a),
         test: (...a) => csBackend().test(...a),
         usage: (...a) => csBackend().usage(...a),
+        warmGhTree: (...a) => (!csIsCF() && GitBackend.warmGhTree ? GitBackend.warmGhTree(...a) : Promise.resolve(null)),
+        invalidateGhTree: (...a) => (!csIsCF() && GitBackend.invalidateGhTree ? GitBackend.invalidateGhTree(...a) : undefined),
+        ghTreeLookupFresh: (...a) => (!csIsCF() && GitBackend.ghTreeLookupFresh ? GitBackend.ghTreeLookupFresh(...a) : { usable: false }),
+        isBatchCommitEnabled: () => (!csIsCF() && GitHubBatch.isEnabled()),
+        captureBatchBase: (...a) => (!csIsCF() ? GitHubBatch.captureBatchBase(...a) : Promise.resolve({ disabled: true, emptyRepo: false })),
+        getMetaAtBase: (...a) => GitHubBatch.getMetaAtBase(...a),
+        readTextAtBase: (...a) => GitHubBatch.readTextAtBase(...a),
+        commitBatch: (...a) => GitHubBatch.commitBatch(...a),
+        clearBatchCache: () => GitHubBatch.clearCache(),
         assertWritePrecondition: (...a) => csBackend().assertWritePrecondition && csBackend().assertWritePrecondition(...a),
         cfRawUrl(path) { return csIsCF() ? CFBackend.rawUrl(path) : ''; },
     };
 
-    async function csReadBigText(path) {
-        if (!Gitee.isCf()) return Gitee.getText(path);
+    async function csReadBigText(path, opts) {
+        if (!Gitee.isCf()) return Gitee.getText(path, opts);
         return await CFBackend.rawText(path);
     }
 
-    async function csCfShaOnly(path, gitGetter) {
-        if (!Gitee.isCf()) return await gitGetter();
-        return await CFBackend.headMeta(path);
+    async function csCfShaOnly(path, gitGetter, opts) {
+        if (Gitee.isCf()) return await CFBackend.headMeta(path);
+        if (
+            Gitee.isGithub && Gitee.isGithub()
+            && typeof Gitee.getMeta === 'function'
+            && (Gitee.getMeta !== __defaultGetMeta || Gitee.getBase64 === __defaultGetBase64)
+        ) {
+            return await Gitee.getMeta(path, opts);
+        }
+        return await gitGetter();
     }
 
     function csClearCaches() {
         try { for (const k of Object.keys(__dirEntryCache)) delete __dirEntryCache[k]; } catch { }
-        __ghTreeCache = { ts: 0, arr: null };
+        __ghTreeEpoch += 1;
+        __ghTreeCache = { ts: 0, arr: null, complete: false, truncated: false, repoKey: '', pathMap: null, backoffUntil: 0, epoch: __ghTreeEpoch };
+        GitHubBatch.clearCache();
         if (typeof onExtraClearCaches === 'function') {
             try { onExtraClearCaches(); } catch { }
         }
@@ -137,6 +168,7 @@ export function createTransport({
         settings.__csHealSeen = {};
         delete settings.pendingCloudDeletes;
         delete settings.pendingCloudListRestores;
+        GitHubBatch.clearCache();
         if (typeof saveSettingsDebounced === 'function') saveSettingsDebounced();
     }
 
@@ -159,13 +191,14 @@ export function createTransport({
             }
             return m;
         } catch (err) {
-            recordDiag('error', 'cloudShaMap', String((err && err.message) || err), { dirPath }, [settings.token, settings.cfKey]);
+            recordDiag('error', 'cloudShaMap', '读取云端目录摘要失败', { ...extractSafeErrorMeta(err), dirPath }, [settings.token, settings.cfKey]);
             throw err;
         }
     }
 
     return {
         GitBackend,
+        GitHubBatch,
         CFBackend,
         CF_NET,
         Gitee,
