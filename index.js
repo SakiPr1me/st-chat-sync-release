@@ -3,70 +3,70 @@
 // 云端：Gitee Contents API（浏览器直连，CORS 已实测放行）
 
 import { extension_settings, getContext } from '../../../extensions.js';
-import { createSelfUpdater } from './self-update.js?b=0.15.2';
-import { DIAG_MAX, SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, formatDiagReport, getNetStats, resetNetStats } from './src/shared/errors.js?b=0.15.2';
+import { createSelfUpdater } from './self-update.js?b=0.15.3';
+import { DIAG_MAX, SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, formatDiagReport, getNetStats, resetNetStats } from './src/shared/errors.js?b=0.15.3';
 import {
     b64Encode, b64Decode, bytesToB64 as __csBytesToB64,
     sha1Bytes, sha1Text, gitBlobSha, jsonStableString,
     safeName as __safeName, stripCardRuntime as __csStripCardRuntime,
     csCfgEncode, csCfgDecode,
-} from './src/shared/codec.js?b=0.15.2';
+} from './src/shared/codec.js?b=0.15.3';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION, DEFAULT_SETTINGS, CONFIG_KEEP_KEYS,
     CS_CF_ADDR_FIXED_EXAMPLE, CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH, initSettings,
-} from './src/shared/state.js?b=0.15.2';
-import { createTransport, __csCfApiMsg, __csCfWriteRetryable } from './src/transport/interface.js?b=0.15.2';
+} from './src/shared/state.js?b=0.15.3';
+import { createTransport, __csCfApiMsg, __csCfWriteRetryable } from './src/transport/interface.js?b=0.15.3';
 import {
     SEG_MIN_MSGS, SEG_TARGET_BYTES,
     manifestPathOf, __csChatStemOf, isChatInternalFileName, classifyChatCloudFile, chatFileBelongsToStem,
     partFileName, splitChatSegmentsBySize, assembleChatText,
     cloudChatLocation, parseCloudChatManifest, parseDeletingChatManifest, planPartialDownload, createChatStorage,
-} from './src/core/chat-storage.js?b=0.15.2';
+} from './src/core/chat-storage.js?b=0.15.3';
 import {
     parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, __csBranchSet, __csBranchMergeInfo, sameMessageSequence,
     __classifyChatDiffCore, classifyChatDiff, __csAdoptCloudGreeting, decideImportMerge,
     mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from './src/core/chat-merge.js?b=0.15.2';
+} from './src/core/chat-merge.js?b=0.15.3';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, cardsPath as __cardsPath,
     entryPath as __entryPath, cardFileOf as __cardFileOf, entryOf as __entryOf,
     entryCloudSha as __entryCloudSha, cardKeyLocal as __cardKeyLocal,
     cardKeyCloud as __cardKeyCloud, cardShaOfB64 as __cardShaOfB64,
     createCardIdentity,
-} from './src/core/card-identity.js?b=0.15.2';
+} from './src/core/card-identity.js?b=0.15.3';
 import {
     UPLOAD_CONCURRENCY, CS_CF_WRITE_CONCURRENCY, csMapLimit,
     createIssueCollector, createSyncEngine,
-} from './src/core/sync-engine.js?b=0.15.2';
+} from './src/core/sync-engine.js?b=0.15.3';
 import {
     __csCaseFileKey, __csValidateNativeWorldbookData, __csValidateNativeWorldbookText,
     __csWorldContentMatchesExpected, createHostWorldbookIO, createWorldbookAdapter, skipLocalWorldbook,
-} from './src/adapters/worldbook.js?b=0.15.2';
+} from './src/adapters/worldbook.js?b=0.15.3';
 import {
     CONFLICT_OVERWRITE, CONFLICT_SAVE_ELSEWHERE, CONFLICT_CANCEL,
     __csCloudChatRevision, __csVerbOf, __csSetStatus, setStatus, createDialogsUi,
-} from './src/ui/dialogs.js?b=0.15.2';
-import { createBranchHudUi } from './src/ui/branch-hud.js?b=0.15.2';
-import { CS_FA_ICONS, __csSvgIcon, createFloatBallUi } from './src/ui/float-ball.js?b=0.15.2';
-import { createPanelUi } from './src/ui/panel.js?b=0.15.2';
+} from './src/ui/dialogs.js?b=0.15.3';
+import { createBranchHudUi } from './src/ui/branch-hud.js?b=0.15.3';
+import { CS_FA_ICONS, __csSvgIcon, createFloatBallUi } from './src/ui/float-ball.js?b=0.15.3';
+import { createPanelUi } from './src/ui/panel.js?b=0.15.3';
 import {
     FULL_ARCHIVE_LATEST, localStamp as __csLocalStamp, csArchiveFeedMeta,
     fullArchiveFp as __fullArchiveFp, fullArchiveRetryable as __fullArchiveRetryable,
     createArchiveBundleAdapter,
-} from './src/adapters/archive-bundle.js?b=0.15.2';
+} from './src/adapters/archive-bundle.js?b=0.15.3';
 import {
     humanBytes, parseSizeStr, fmtPrevText as __fmtPrevText, previewAfterContent,
     createCleanerAdapter,
-} from './src/adapters/cleaner.js?b=0.15.2';
-import { CARD_CHUNK_CHARS, GITHUB_CARD_SINGLE_MAX_BYTES, decodedBase64ByteLength, createCharChatAdapter } from './src/adapters/char-chat.js?b=0.15.2';
+} from './src/adapters/cleaner.js?b=0.15.3';
+import { CARD_CHUNK_CHARS, GITHUB_CARD_SINGLE_MAX_BYTES, decodedBase64ByteLength, createCharChatAdapter } from './src/adapters/char-chat.js?b=0.15.3';
 import {
     CONN_PRESET_GROUPS, CONN_NAME_KEY, CONN_SENSITIVE_FIELDS,
     THEME_CLOUD_DIR, REGEX_CLOUD_DIR, USER_CLOUD_DIR,
     EXT_MANIFEST_PATH, EXT_CONFIGS_DIR, EXT_BUNDLES_DIR, TH_SCRIPTS_DIR, API_CLOUD_DIR,
     CONFIG_CHUNK_MAX, _connPresetVisible, stripPresetSensitiveFields, uniqueCfgName,
     applyPersonaRemoval, __extSafeConfig, parseCfgItem, createConfigItemsAdapter,
-} from './src/adapters/config-items.js?b=0.15.2';
+} from './src/adapters/config-items.js?b=0.15.3';
 import { eventSource, event_types, saveSettingsDebounced, saveSettings, saveCharacterDebounced, displayPastChats, openCharacterChat, getRequestHeaders, getCharacters, select_selected_character, setCharacterId, reloadCurrentChat, doNewChat, deleteCharacter, chat_metadata, saveMetadata, scrollChatToBottom, settings as stSettings } from '../../../../script.js';
 // 0.12.23 旧版酒馆兼容(1.13/1.14看不到插件的真凶): importCharacterChat/redisplayChat 在1.14未导出/不存在——
 // 顶层命名导入会让模块链接失败、整个插件静默消失。改命名空间导入+运行时探测降级：旧版能加载，功能优雅降级
@@ -110,7 +110,12 @@ try {
 const settings = initSettings(extension_settings);
 let __csCfNameFromCfg = '';
 
+// This facade belongs to cloud sync only. Never replace the host's notification service.
+const toastr = Object.fromEntries(['info','success','warning','error'].map(level =>
+    [level,(...args) => __dialogsUi().notices(level,...args)]));
+toastr.last = () => __dialogsUi().lastNotice();
 const __transport = createTransport({
+    bindCommitProgress: () => __dialogsUi().bindCommitProgress(),
     settings,
     saveSettingsDebounced,
     onQuota(q) {
@@ -186,6 +191,7 @@ let __charChatAdapterInst = null;
 function __charChatAdapter() {
     if (!__charChatAdapterInst) {
         __charChatAdapterInst = createCharChatAdapter({
+            toastrObj: toastr,
             Gitee,
             settings,
             extension_settings,
@@ -240,6 +246,7 @@ function __charChatAdapter() {
             getCloudChat: (...a) => getCloudChat(...a),
             getCloudChatSmart: (...a) => getCloudChatSmart(...a),
             putCloudChat: (...a) => putCloudChat(...a),
+            putNewChatGroup: (...a) => __chatStorage.putNewChatGroup(...a),
             syncMapFor: (...a) => syncMapFor(...a),
             localNameOf: (...a) => localNameOf(...a),
             setLocalName: (...a) => setLocalName(...a),
@@ -331,11 +338,7 @@ async function deleteCharFromCloud(...a) { return __charChatAdapter().deleteChar
 async function deleteLocalCharacter(...a) { return __charChatAdapter().deleteLocalCharacter(...a); }
 // ===================== 聊天云端分段存储（已抽离至 src/core/chat-storage.js） =====================
 function csSumToast(msg, failN, okStyle) {
-    try {
-        const s2 = String(msg);
-        if (Number(failN) > 0) { toastr.warning(s2); return; }
-        (okStyle === 'success' ? toastr.success : toastr.info)(s2);
-    } catch { }
+    try { __dialogsUi().summaryNotice(msg,Number(failN)>0,okStyle); } catch { }
 }
 const __chatStorage = createChatStorage({
     transport: Gitee,
@@ -361,6 +364,8 @@ let __dialogsUiInst = null;
 function __dialogsUi() {
     if (!__dialogsUiInst) {
         __dialogsUiInst = createDialogsUi({
+            toastrObj: toastr,
+            isBatchCommitEnabled: () => Gitee.isBatchCommitEnabled?.(true),
             Popup,
             settings,
             extension_settings,
@@ -644,7 +649,7 @@ const __syncEngine = createSyncEngine({
         return !!(btn && getComputedStyle(btn).display !== 'none');
     },
     isConflictBusy: () => Boolean(window.__csConflictBusy),
-    onHideBusy: () => { hideBusy(); },
+    onHideBusy: () => { hideBusy({release:true}); },
     onGenActiveChange(active) {
         if (active) __csChatActAt = Date.now();
         try { document.body.classList.toggle('cs-gen-active', !!active); } catch { }
@@ -887,6 +892,7 @@ let __configItemsAdapterInst = null;
 function __configItemsAdapter() {
     if (!__configItemsAdapterInst) {
         __configItemsAdapterInst = createConfigItemsAdapter({
+            toastrObj: toastr,
             Gitee,
             settings,
             extension_settings,
@@ -1016,6 +1022,7 @@ let __panelUiInst = null;
 function __panelUi() {
     if (!__panelUiInst) {
         __panelUiInst = createPanelUi({
+            toastrObj: toastr,
             entryUrl: import.meta.url,
             Gitee,
             settings,
@@ -1059,6 +1066,7 @@ function __panelUi() {
             hideBusy,
             csSetStatus: __csSetStatus,
             csConfirm,
+            viewSyncNotes: () => __dialogsUi().viewSyncNotes(),
             isWorldbookBound,
             listGlobalWorldbookNames,
             listCloudWorldbooks,
@@ -1279,6 +1287,7 @@ function __csBranchHudUpdate() { return __branchHudUi.hudUpdate(); }
 
 // ═══ 悬浮球、快捷浮窗与拓展菜单入口（已抽离至 src/ui/float-ball.js） ═══
 const __floatBallUi = createFloatBallUi({
+            toastrObj: toastr,
     settings,
     saveSettingsDebounced,
     ensurePanel: () => ensurePanel(),
@@ -1461,16 +1470,16 @@ window.__stChatSyncDebug = {
     },
     autoConnectIfConfigured,
     // M2-CF-DBG：e2e 用（快照/恢复连接配置，跑完把副本 restore 回原样，防污染 git 套件）
-    get cfg() { return { backend: settings.backend || '', cfUrl: settings.cfUrl || '', cfKey: settings.cfKey || '', cfName: settings.cfName || '', owner: settings.owner || '', repo: settings.repo || '', token: settings.token || '', server: settings.server || '', ghBatchCommit: Boolean(settings.ghBatchCommit) }; },
+    get cfg() { return { backend: settings.backend || '', cfUrl: settings.cfUrl || '', cfKey: settings.cfKey || '', cfName: settings.cfName || '', owner: settings.owner || '', repo: settings.repo || '', token: settings.token || '', server: settings.server || '', ghBatchCommit: settings.ghBatchCommit }; },
     applyCfg(o) {
         for (const k of ['backend', 'cfUrl', 'cfKey', 'cfName', 'owner', 'repo', 'token', 'server']) if (o && o[k] !== undefined) settings[k] = o[k];
-        if (o && o.ghBatchCommit !== undefined) settings.ghBatchCommit = Boolean(o.ghBatchCommit);
+        if (o && o.ghBatchCommit !== undefined) settings.ghBatchCommit = o.ghBatchCommit === 'auto' ? 'auto' : Boolean(o.ghBatchCommit);
         csClearCaches();
         saveSettingsDebounced();
         return this.cfg;
     },
-    setGhBatchCommit(v) { settings.ghBatchCommit = Boolean(v); csClearCaches(); saveSettingsDebounced(); return settings.ghBatchCommit; },
-    get ghBatchCommit() { return Boolean(settings.ghBatchCommit); },
+    setGhBatchCommit(v) { settings.ghBatchCommit = v === 'auto' ? 'auto' : Boolean(v); csClearCaches(); saveSettingsDebounced(); return settings.ghBatchCommit; },
+    get ghBatchCommit() { return settings.ghBatchCommit; },
     CONFIG_KEEP_KEYS,
     get backendName() { return csPlatformName(); },
     cardChunkChars: CARD_CHUNK_CHARS,

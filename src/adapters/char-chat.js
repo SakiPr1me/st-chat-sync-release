@@ -1,23 +1,23 @@
 // 角色卡 + 绑定世界书 + 聊天同步编排适配器（含大卡分块、版本化不可变发布/恢复、整包与选中导入、TT 原生导入、单聊/全角色编排）
 // 完整保留关口①（15 轮）与关口②（21 轮）独立审计验收通过的全部并发、恢复与防污染保护机制。
 
-import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.2';
+import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.3';
 import {
-    gitBlobSha, jsonStableString, stripCardRuntime as __csStripCardRuntime,
-} from '../shared/codec.js?b=0.15.2';
-import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.2';
-import { manifestPathOf } from '../core/chat-storage.js?b=0.15.2';
+    gitBlobSha,  jsonStableString, stripCardRuntime as __csStripCardRuntime,
+} from '../shared/codec.js?b=0.15.3';
+import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.3';
+import { manifestPathOf } from '../core/chat-storage.js?b=0.15.3';
 import {
-    parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
+    localChatDigest, parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, classifyChatDiff, __csAdoptCloudGreeting,
     decideImportMerge, mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from '../core/chat-merge.js?b=0.15.2';
+} from '../core/chat-merge.js?b=0.15.3';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, entryPath as __entryPath,
     cardFileOf as __cardFileOf, entryOf as __entryOf, cardShaOfB64 as __cardShaOfB64,
-} from '../core/card-identity.js?b=0.15.2';
-import { csMapLimit } from '../core/sync-engine.js?b=0.15.2';
-import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.2';
+} from '../core/card-identity.js?b=0.15.3';
+import { csMapLimit } from '../core/sync-engine.js?b=0.15.3';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.3';
 
 export const CARD_CHUNK_CHARS = 640 * 1024; // base64 字符数/块(API body 限额内，非 GitHub 单文件上限)
 export const GITHUB_CARD_SINGLE_MAX_BYTES = 16 * 1024 * 1024; // GitHub 单文件原始二进制上限（16 MiB）
@@ -87,6 +87,7 @@ export function createCharChatAdapter(deps) {
         getCloudChat,
         getCloudChatSmart,
         putCloudChat,
+        putNewChatGroup,
         syncMapFor,
         localNameOf,
         setLocalName,
@@ -2197,7 +2198,26 @@ export function createCharChatAdapter(deps) {
 
         // 1) 写前快照当前权威版本（若调用方传入 expectedSnapshot，严禁把后读到的并发新版当作自己的写入基线！）
         //    同时保守拒写任何未来未知版本清单（v > 2）与受保护的旧版 v1 固定分块迁移！
-        const prevMan = await Gitee.getText(manifestPath);
+        // Existing single-file edits only. One uncached directory read checks all three paths.
+        const fastEdit = opts.verifySingleDirectory && storeAsSingle && opts.singleCardMode
+            && !needPrevBodyForRollback && Gitee.isBatchCommitEnabled?.()
+            && !opts.expectedSnapshot?.manifestSha && /^[a-f0-9]{40}$/.test(opts.expectedSnapshot?.singleSha || '')
+            && singlePath.endsWith('/character.png');
+        const dir = singlePath.slice(0, singlePath.lastIndexOf('/'));
+        const target = fastEdit ? __csCardBackendSig() : null;
+        const verifyEdit = (entries, expected) => {
+            if (target !== __csCardBackendSig() || !Gitee.isBatchCommitEnabled()
+                || !Array.isArray(entries) || entries.length >= 1000
+                || entries.some(e => !e?.name || !e.type || e.name === 'cards.json' || e.name === 'character.png.manifest.json')
+                || new Set(entries.map(e => e.name)).size !== entries.length
+                || !entries.some(e => e.name === 'character.png' && e.type === 'file' && e.path === singlePath && e.sha === expected)) {
+                throw new SyncError('角色目录或版本已变化，请核对后再同步', {
+                    category: 'conflict', code: 'CARD_CONCURRENT_UPDATE', status: 409, path: singlePath,
+                });
+            }
+        };
+        if (fastEdit) verifyEdit(await Gitee.listEntries(dir, { fresh: true }), opts.expectedSnapshot.singleSha);
+        const prevMan = fastEdit ? null : await Gitee.getText(manifestPath);
         let parsedPrevMan = null;
         if (prevMan && prevMan.content) {
             parsedPrevMan = __assertNotBlockedLegacyV1Manifest(prevMan.content, manifestPath, { storeAsSingle });
@@ -2222,7 +2242,7 @@ export function createCharChatAdapter(deps) {
                 prevPinnedParts = null; // 无法锁定快照时，对旧版 v1 可复用名自动保守保留，绝不盲删！
             }
         }
-        const prevSingle = needPrevBodyForRollback
+        const prevSingle = fastEdit ? { sha: opts.expectedSnapshot.singleSha } : needPrevBodyForRollback
             ? await Gitee.getBase64(singlePath)
             : await csCfShaOnly(singlePath, () => Gitee.getBase64(singlePath), allowSingleTreeMiss ? { allowTreeMiss: true } : undefined);
 
@@ -2242,7 +2262,7 @@ export function createCharChatAdapter(deps) {
                 });
             }
         }
-        if (opts && typeof opts.verifyBeforeCommit === 'function') {
+        if (!fastEdit && opts && typeof opts.verifyBeforeCommit === 'function') {
             await opts.verifyBeforeCommit();
         }
 
@@ -2334,6 +2354,7 @@ export function createCharChatAdapter(deps) {
                     const parentDir = sSlash > 0 ? singlePath.slice(0, sSlash) : '';
                     const baseName = sSlash > 0 ? singlePath.slice(sSlash + 1) : singlePath;
                     const postEntries = await Gitee.listEntries(parentDir, { fresh: true });
+                    if (fastEdit) verifyEdit(postEntries, cardSha);
                     if (Array.isArray(postEntries)) {
                         const cardsEnt = postEntries.find((e) => e && e.type === 'file' && e.name === 'cards.json') || null;
                         if (cardsEnt) {
@@ -3209,6 +3230,16 @@ export function createCharChatAdapter(deps) {
             if (prefixHit && prefixHit.usable && !prefixHit.exists) {
                 return { complete: false, reason: 'missing', singleSha: null, manifestSha: null, fromTreeMiss: true, parentEntries: [] };
             }
+            // Only nominate a skip. The caller must still recheck the live directory before any baseline update.
+            if (opts.deferSinglePostCheck && !forceVersioned && Gitee.isBatchCommitEnabled?.(true) && Gitee.ghTreeLookupFresh) {
+                const file = Gitee.ghTreeLookupFresh(filePath);
+                const manifest = Gitee.ghTreeLookupFresh(manifestPath);
+                const index = Gitee.ghTreeLookupFresh(parentDir + '/cards.json');
+                if (file?.usable && file.exists && /^[a-f0-9]{40}$/i.test(localCardSha)
+                    && file.entry?.sha === localCardSha && manifest?.usable && !manifest.exists && index?.usable && !index.exists) {
+                    return { complete: true, mode: 'single', singleSha: localCardSha, manifestSha: null };
+                }
+            }
         }
 
         const parentEntries = await Gitee.listEntries(parentDir, { fresh: true });
@@ -3329,6 +3360,7 @@ export function createCharChatAdapter(deps) {
     //  单卡模式（名字下只有这一张卡）：与 0.12.x 完全一致——写 sync/<名>/character.png，不产 cards.json / cards/ 文件。
     //  卡级模式（名字下 ≥2 张卡）：每张卡各有云端身份 cards/<id>.png；主卡额外镜像一份到老路径 character.png。
     async function exportCharacter(charName, worldName, opts = {}) {
+        const initialTarget = __csCardBackendSig();
         const detailOut = (opts && opts.detailOut && typeof opts.detailOut === 'object') ? opts.detailOut : null;
         const quiet = Boolean(opts && opts.quiet);
         const setDetail = (cardAction, worldAction, worldReason = '') => {
@@ -3366,6 +3398,23 @@ export function createCharChatAdapter(deps) {
                 deferSinglePostCheck: true,
             });
 
+            if (initialTarget !== __csCardBackendSig()) throw new Error('已切换仓库，已停止上传。');
+            const previous = settings.lastCloudSha?.[cardPath];
+            if (Gitee.isBatchCommitEnabled?.(true) && !singleCheck.complete && !singleCheck.manifestSha
+                && (previous || null) !== (singleCheck.singleSha || null)) {
+                const dest = __csCardBackendSig();
+                const restoring = !singleCheck.singleSha;
+                const question = restoring ? '云端已没有这张角色卡。要把本机版本重新上传吗？'
+                    : '云端的角色卡和本机不同。继续会用本机版本覆盖云端角色卡。拿不准请取消，单独上传当前聊天。';
+                const approved = !quiet && typeof csConfirm === 'function' && await csConfirm(
+                    restoring ? '恢复云端角色卡' : '覆盖云端角色卡', question);
+                if (!approved || dest !== __csCardBackendSig() || !Gitee.isBatchCommitEnabled(true)
+                    || settings.lastCloudSha?.[cardPath] !== previous) {
+                    throw new SyncError('已保留云端现状。请打开该角色，单独上传角色和聊天以确认版本，或只上传当前聊天。', {
+                        category:'conflict', code:'CARD_CONCURRENT_UPDATE', status:409, path:cardPath,
+                    });
+                }
+            }
             // Stage 3 (Unit 4): Single-card mode atomic 2-in-1 commit (character.png + world.json in 1 commit)
             // when GitHub batch commit is enabled, card fits single-file (<=16 MiB), no old chunk manifest,
             // and bound worldbook also needs upload. Pins cards.json:null + manifest:null + card + world against ONE baseCommitSha!
@@ -3464,6 +3513,11 @@ export function createCharChatAdapter(deps) {
                     if (singleCheck.mode === 'single') {
                         // 单文件快速跳过：一次实时目录直读（HTTP 200）同时复核未升级多卡、未变分块、character.png SHA 未变，并复用实时 world.json SHA！
                         const postSkipEntries = await Gitee.listEntries(base, { fresh: true });
+                        if (Gitee.isBatchCommitEnabled?.(true) && (!Array.isArray(postSkipEntries)
+                            || postSkipEntries.some(e => !e?.name || !e.type || (['character.png', 'cards.json', 'character.png.manifest.json'].includes(e.name) && e.type !== 'file'))
+                            || postSkipEntries.length >= 1000 || new Set(postSkipEntries.map(e => e.name)).size !== postSkipEntries.length)) {
+                            throw new SyncError('云端角色目录不完整，已停止同步', { category: 'integrity', code: 'CARD_DIRECTORY_INVALID' });
+                        }
                         const cardsEnt = (Array.isArray(postSkipEntries) ? postSkipEntries : [])
                             .find((e) => e && e.type === 'file' && e.name === 'cards.json') || null;
                         if (cardsEnt) {
@@ -3505,6 +3559,7 @@ export function createCharChatAdapter(deps) {
                 const putRes = await __cardPutSmart(base, cardB64, {
                     charName,
                     singleCardMode: true,
+                    verifySingleDirectory: true,
                     expectedSnapshot: {
                         singleSha: singleCheck.singleSha,
                         manifestSha: singleCheck.manifestSha,
@@ -5166,6 +5221,10 @@ export function createCharChatAdapter(deps) {
         const cloud = await getCloudChat(p, { allowTreeMiss: true }).catch(error => { __chatReadIssue(plan.localName, error.message); return undefined; });
         if (cloud === undefined) return null;
         const preflight = preDecisions?.get(plan.localName);
+        if (preflight?.localDigest && preflight.localDigest !== await localChatDigest(chatText)) {
+            __chatReadIssue(plan.localName, '本机聊天在比对后有变化，已暂停这条上传，请重试');
+            return null;
+        }
         if (preDecisions && (!preflight || preflight.error || preflight.revision !== __csCloudChatRevision(cloud))) {
             __chatReadIssue(plan.localName, preflight?.error || '云端聊天在比对后有变化，请重试这条聊天');
             return null;
@@ -5216,6 +5275,7 @@ export function createCharChatAdapter(deps) {
     function __csEmptyChatTake() { return __issueCollector.takeEmpty(); }
     function __chatReadIssuesText(issues) { return __issueCollector.formatIssuesText(issues, PLUGIN_VERSION); }
     async function exportChats(charName, chatItems, preDecisions = null, avatar = '') {
+        const target = Gitee.isBatchCommitEnabled?.(true) ? __csCardBackendSig() : null;
         const uploaded = [];
         const skipped = [];
         // ★0.13.46：本轮清单/计数在这里归零（上一轮若在写仓阶段抛错、没走到 pushCurrentCharacter 的 take，
@@ -5259,12 +5319,39 @@ export function createCharChatAdapter(deps) {
             uploaded.push(plan.localName);
             return true;
         };
-        {
-            const __res = await csMapLimit(jobs, csWriteConc(), __writeJob);
-            for (const [i, result] of __res.entries()) {
-                if (result?.e) __chatReadIssue(jobs[i].plan.localName, result.e.message);
+        const single = () => avatar && __cardsNamed(charName).length === 1 && __charByAvatar(avatar) === __cardsNamed(charName)[0];
+        const ordinary = async subset => {
+            const results = await csMapLimit(subset, csWriteConc(), __writeJob);
+            for (const [i, result] of results.entries()) {
+                if (result?.e) __chatReadIssue(subset[i].plan.localName, result.e.message);
             }
-        }
+        };
+        if (target && putNewChatGroup && jobs.length > 1 && jobs.every(j => j?.decision === 'new' && !j.plan.mapped)
+            && new Set(jobs.map(j => j.p.toLowerCase())).size === jobs.length && single()) {
+            for (let i = 0; i < jobs.length; i += 6) {
+                const part = jobs.slice(i, i + 6);
+                const check = () => {
+                    if (target !== __csCardBackendSig() || !Gitee.isBatchCommitEnabled(true) || !single()
+                        || part.some(j => syncMapFor(charName)[j.p] || cloudPathOfLocal(charName, j.plan.localName))) {
+                        throw new Error('同步目标或聊天归属已变化，已暂停上传');
+                    }
+                };
+                check();
+                const shas = await putNewChatGroup(charName, part, check);
+                check();
+                if (!shas) { await ordinary(part); continue; }
+                delete settings.lastCloudSha[`sync/${charName}/chat-list.json`];
+                for (const [k, j] of part.entries()) {
+                    settings.lastCloudSha[j.p] = shas[k];
+                    setLocalName(charName, j.p, j.plan.localName);
+                    __csMarkChatSynced(j.p);
+                    uploaded.push(j.plan.localName);
+                }
+                doneCount += part.length;
+                saveSettingsDebounced();
+                showBusy(doneCount, plans.length, `上传 ${charName}`, part.at(-1).plan.localName);
+            }
+        } else await ordinary(jobs);
         const chatListPath = `sync/${charName}/chat-list.json`;
         let skipChatListMerge = false;
         if (
@@ -5325,6 +5412,10 @@ export function createCharChatAdapter(deps) {
     // 上传角色（按角色名，不依赖「当前打开的聊天/角色」，避免批量切换污染当前会话）
     // 成功返回 true；角色不存在/导出失败 → throw（上层据此计 fail，不再「假成功」）
     async function pushCurrentCharacter(charName, opts = {}) {
+        const pushTarget = __csCardBackendSig();
+        const checkPushTarget = () => {
+            if (pushTarget !== __csCardBackendSig()) throw new Error('已切换仓库，已停止上传。请核对当前连接。');
+        };
         const name = charName || currentCharName();
         if (!name) { toastr.warning('当前没有打开的单人角色聊天，或未指定要上传的角色'); throw new Error('未指定角色'); }
         // 0.13.0 卡级：给了 avatar 就按卡面精确定位——同名多卡时"按名取第一张"会传错卡
@@ -5335,6 +5426,7 @@ export function createCharChatAdapter(deps) {
         const preDecisions = new Map();
         const chatItems0 = await getCharChatFileNames(name, avatar);
         await preResolveUploadConflicts(name, chatItems0, preDecisions, (opts && opts.presetDecision) || null, avatar);
+        checkPushTarget();
         const __lockTok = __csTryBusy('op_1011');
         if (!__lockTok) { toastr.warning('已有同步在进行中，本次跳过，稍后再试'); return false; }
         try {
@@ -5352,7 +5444,8 @@ export function createCharChatAdapter(deps) {
                 throw e;
             }
             const chatItems = chatItems0 || await getCharChatFileNames(name, avatar);
-            const { uploaded, skipped } = await exportChats(name, chatItems, preDecisions, avatar);
+            checkPushTarget();
+        const { uploaded, skipped } = await exportChats(name, chatItems, preDecisions, avatar);
             const readIssues = __chatReadIssuesTake();
             const emptySkipped = __csEmptyChatTake();   // ★0.13.46：真·空聊天（本机没有消息）——温和一句话，不吓人
             const cardAction = expDetail.cardAction || 'uploaded';
@@ -5405,7 +5498,116 @@ export function createCharChatAdapter(deps) {
         } finally { hideBusy(); __csReleaseBusy(__lockTok); }
     }
 
-    // 批量上传：遍历本地所有角色，逐个按名字同步（卡+世界书+全部聊天）。不切换当前聊天/角色。
+    // Group independent single cards. Never retry an attempted batch as individual overwrites.
+    async function tryCardGroup(chars, start, dupNames, progressToken) {
+        if (!Gitee.isBatchCommitEnabled?.(true) || !Gitee.ghTreeHasPrefixFresh || chars.length - start < 3) return null;
+        const fresh = name => {
+            const hit = Gitee.ghTreeHasPrefixFresh('sync/' + name);
+            if (!hit?.usable) return false;
+            const path = 'sync/' + name + '/character.png';
+            const prev = settings.lastCloudSha?.[path];
+            if (!hit.exists) return !prev && !settings.lastCloudSha?.['sync/' + name + '/world.json'];
+            const card = Gitee.ghTreeLookupFresh?.(path);
+            return card?.usable && card.exists && prev && card.entry.sha === prev;
+        };
+        if (!fresh(chars[start].name)) return null;
+        const lock = __csTryBusy('op_1011');
+        if (!lock) return null;
+        const backend = __csCardBackendSig();
+        const rows = [], files = [], preconditions = [];
+        let bytes = 0;
+        const eligible = (name, avatar) => {
+            const local = __cardsNamed(name);
+            return local.length === 1 && local[0].avatar === avatar && __charByAvatar(avatar) === local[0]
+                && !Object.keys(settings.syncMap?.[name] || {}).length
+                && __stemOf(getContext().characters?.[getContext().characterId]?.avatar) !== __stemOf(avatar);
+        };
+        try {
+            for (const { name, avatar } of chars.slice(start, start + 10)) {
+                if (!avatar || !avatar.endsWith('.png') || dupNames.has(name) || /[\\/\r\n\0]/.test(name)
+                    || name === '.' || name === '..' || !fresh(name) || !eligible(name, avatar)) break;
+                updateBatchProgress(progressToken,{ current:start+rows.length+1, itemName:name, subAction:'正在检查角色卡和世界书' });
+                let content, world, embedded = false;
+                const worldName = __charByAvatar(avatar).data?.extensions?.world || '';
+                try {
+                    if ((await getCharChatFileNames(name, avatar)).length) break;
+                    content = String(await getCharacterCardB64(name, avatar)).replace(/\s/g, '');
+                    if (!content || !__shouldStoreCardSingle(content, false)) break;
+                    if (worldName) {
+                        const read = await __csReadHostWorld(worldName, { syncCache: true });
+                        if (read.status === 'ok' && read.text) world = read.text;
+                        else if (read.status === 'missing' && __hasEmbeddedCharacterBook(name, avatar)) embedded = true;
+                        else break;
+                    }
+                } catch { break; } // No cloud write yet. The ordinary path reports individual read errors.
+                bytes += decodedBase64ByteLength(content) + (world ? new TextEncoder().encode(world).length : 0);
+                if (bytes > 16 * 1024 * 1024) break;
+                const dir = 'sync/' + name, path = dir + '/character.png', wp = dir + '/world.json';
+                const prev = settings.lastCloudSha?.[path] || null;
+                const prevWorld = settings.lastCloudSha?.[wp] || null;
+                if (prev) {
+                    if (await __cardShaOfB64(content) === prev) break;
+                    // Only carry an unchanged external book. Delegate book changes to conflict handling.
+                    if (world ? (!prevWorld || __csGetWorldBaselineSha(name, '__single__', worldName) !== prevWorld
+                        || __csGetWorldConflictHold(name, '__single__', worldName)
+                        || await gitBlobSha(new TextEncoder().encode(world)) !== prevWorld) : prevWorld) break;
+                }
+                const book = Gitee.ghTreeLookupFresh(wp);
+                if (!book.usable || (book.entry?.sha || null) !== prevWorld) break;
+                files.push({ path, kind: 'base64', content });
+                if (world && !prev) files.push({ path: wp, kind: 'text', content: world });
+                preconditions.push({ path, expectedSha: prev }, { path: wp, expectedSha: prevWorld },
+                    { path: path + '.manifest.json', expectedSha: null }, { path: dir + '/cards.json', expectedSha: null });
+                rows.push({ name, avatar, dir, path, wp, worldName, world, embedded, prev, prevWorld });
+            }
+            if (backend !== __csCardBackendSig()) throw new Error('同步仓库已切换，已停止上传');
+            if (rows.length < 3) return null;
+            const checkLocal = () => {
+                if (backend !== __csCardBackendSig() || !Gitee.isBatchCommitEnabled(true)
+                    || rows.some(r => !eligible(r.name, r.avatar) || (__charByAvatar(r.avatar).data?.extensions?.world || '') !== r.worldName
+                        || (settings.lastCloudSha?.[r.path] || null) !== r.prev || (settings.lastCloudSha?.[r.wp] || null) !== r.prevWorld)) {
+                    throw new Error('同步目标或角色发生变化，请重试');
+                }
+            };
+            checkLocal();
+            const base = await Gitee.captureBatchBase({group:true});
+            checkLocal();
+            if (!base.treeComplete || !(base.treeMap instanceof Map)) return null;
+                if (settings.ghBatchCommit === 'auto' && rows.some(row=>base.treeMap.has(row.dir + '/cards.json'))) {
+                    Gitee.invalidateGhTree();
+                    throw new Error('云端角色归属已变化，请刷新后重新确认。');
+                }
+            for (const [path, entry] of base.treeMap) {
+                const row = rows.find(r => path === r.dir || path.startsWith(r.dir + '/'));
+                if (row?.prev && (path === row.dir && entry.type === 'tree'
+                    || entry.type === 'blob' && (path === row.path && entry.sha === row.prev || path === row.wp && entry.sha === row.prevWorld))) continue;
+                if (path === 'sync' && entry.type !== 'tree') throw new Error('云端角色目录结构异常，已停止上传');
+                if (row) {
+                    Gitee.invalidateGhTree();
+                    return null; // No writes yet. Recheck each character independently.
+                }
+            }
+            checkLocal();
+            updateBatchProgress(progressToken,{ itemName:'本批 '+rows.length+' 张角色卡', subAction:'正在同步本批角色' });
+            const res = await Gitee.commitBatch({ group:true, baseSnapshot: base, files, preconditions, checkTarget: checkLocal, message: 'sync characters' });
+            checkLocal();
+            if (!res?.applied || files.some(f => !/^[a-f0-9]{40}$/i.test(res.fileShas?.[f.path]))) throw new Error('未确认批量上传结果');
+            for (const r of rows) {
+                settings.lastCloudSha[r.path] = res.fileShas[r.path];
+                if (r.world && !r.prev) {
+                    settings.lastCloudSha[r.wp] = res.fileShas[r.wp];
+                    __csSetWorldBaselineSha(r.name, '__single__', r.worldName, res.fileShas[r.wp]);
+                }
+            }
+            saveSettingsDebounced();
+            return { rows };
+        } catch (error) {
+            if (!rows.length) throw error;
+            return { rows, error };
+        } finally { __csReleaseBusy(lock); }
+    }
+
+    // 只合并独立单卡，其他角色逐个同步。
     async function pushAllCharacters(skipConfirm = false, presetDecision = null) {
         // 0.12.27 修: 此前顶部抢全局同步锁且整批持有, 而每个角色内部 pushCurrentCharacter 还要再抢同一把锁——
         // 必然抢不到→静默跳过并返回false→外层还把false计成"成功"→假成功实际什么都没传(用户实报)。
@@ -5423,12 +5625,44 @@ export function createCharChatAdapter(deps) {
         if (!skipConfirm && !await csConfirm('⚠ 上传全部角色', `将把本地 <b>${total}</b> 张角色卡同步到云端（内容一致的会自动跳过，不会重复上传）。${dupNames.size ? `<br>其中 <b>${dupNames.size}</b> 个名字有多张卡（同名卡），会按卡面分开各存各的。` : ''}<br>确定开始吗？`)) return;
         setStatus(`正在同步全部角色：0/${total}…`);
         batchTok = beginBatchProgress('正在上传全部角色', total);
+        const batchTarget = __csCardBackendSig();
         if (typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree({ fresh: true });
         let ok = 0, fail = 0, skipped = 0;
         let cardUploaded = 0, cardSkipped = 0, chatsUploaded = 0, worldSkippedCount = 0, worldEmbeddedCount = 0, chatIssueCount = 0;
+        let uncertain = false;
         const failedNames = []; const skippedNames = [];
         for (let i = 0; i < total; i++) {
+            if (batchTarget && batchTarget !== __csCardBackendSig()) throw new Error('同步仓库已切换，已停止上传');
             if (i > 0 && typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree();
+            if (batchTarget && batchTarget !== __csCardBackendSig()) throw new Error('同步仓库已切换，已停止上传');
+            const group = await tryCardGroup(chars, i, dupNames, batchTok);
+            if (group) {
+                const count = group.rows.length;
+                if (group.error) {
+                    fail += count;
+                    failedNames.push(...group.rows.map(r => r.name + ' · ' + group.error.message));
+                    recordDiag('warn', 'card.group', '角色批量上传未确认', { count, code: group.error.code || 'GROUP_FAILED' });
+                    if (!isBatchAmbiguousError(group.error) && settings.ghBatchCommit === 'auto') {
+                        skipped += total - i - count;
+                        skippedNames.push(...chars.slice(i+count).map(r=>r.name+' · 上一批失败，已暂停'));
+                        toastr.warning('这批角色未能完成，已停止上传。请查看同步明细。');
+                        break;
+                    }
+                    if (isBatchAmbiguousError(group.error)) {
+                        skipped += total - i - count;
+                        skippedNames.push(...chars.slice(i + count).map(r => r.name));
+                        uncertain = true; toastr.warning('无法确认这一批是否已保存，已暂停后续上传。请在网络恢复后核对云端。');
+                        break;
+                    }
+                } else {
+                    ok += count;
+                    cardUploaded += count;
+                    worldEmbeddedCount += group.rows.filter(r => r.embedded).length;
+                }
+                i += count - 1;
+                updateBatchProgress(batchTok, { current: i + 1, itemName: chars[i].name, done: ok, fail, skipped });
+                continue;
+            }
             const name = chars[i].name;
             const avatar = __stemOf(chars[i].avatar) + '.png';
             const label = dupNames.has(name) ? `${name}（卡面 ${__stemOf(avatar)}）` : name;
@@ -5450,18 +5684,25 @@ export function createCharChatAdapter(deps) {
                         worldSkippedCount++;
                     }
                 }
-            } catch (e) { fail++; failedNames.push(label); console.warn('[chat-sync] 角色同步失败', label, e); setStatus(`角色「${label}」同步失败`); }
+            } catch (e) { fail++; failedNames.push(label+' · '+e.message); console.warn('[chat-sync] 角色同步失败', label, e); setStatus(`角色「${label}」同步失败`);
+                if (isBatchAmbiguousError(e)) {
+                    skipped += total - i - 1;
+                    skippedNames.push(...chars.slice(i + 1).map(r => r.name));
+                    uncertain = true; toastr.warning('无法确认这一批是否已保存，已暂停后续上传。请在网络恢复后核对云端。');
+                    break;
+                }
+            }
             updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped });
         }
         setStatus('');
-        endBatchProgress(batchTok); batchTok = null;
+        endBatchProgress(batchTok, { ok, fail, skipped, extra:chatIssueCount+worldSkippedCount, detail:uncertain ? '未收到保存确认，请先核对云端再重试' : [cardUploaded && '上传 '+cardUploaded+' 张卡', cardSkipped && '未变 '+cardSkipped+' 张卡', chatsUploaded && '上传 '+chatsUploaded+' 份聊天', chatIssueCount && '聊天异常 '+chatIssueCount, worldSkippedCount && '未上传世界书 '+worldSkippedCount].filter(Boolean).join(' · '), names:[...failedNames,...skippedNames] }); batchTok = null;
         const detailParts = [];
         if (cardUploaded || cardSkipped) detailParts.push(`角色卡上传 ${cardUploaded}、已是最新跳过 ${cardSkipped}`);
         if (chatsUploaded) detailParts.push(`聊天上传 ${chatsUploaded} 个`);
         if (worldEmbeddedCount) detailParts.push(`内置世界书随卡同步 ${worldEmbeddedCount} 个`);
         if (worldSkippedCount) detailParts.push(`世界书未上传 ${worldSkippedCount} 个`);
         if (chatIssueCount) detailParts.push(`聊天跳过异常 ${chatIssueCount} 条`);
-        const summaryMsg = `全部角色同步完成：完成 ${ok}，失败 ${fail}${skipped ? `，跳过 ${skipped}` : ''} / 共 ${total}${detailParts.length ? `（${detailParts.join('；')}）` : ''}${failedNames.length ? `（失败：${csShortList(failedNames)}）` : ''}${skippedNames.length ? `（跳过：${csShortList(skippedNames)}）` : ''}`;
+        const summaryMsg = `全部角色同步结果：完成 ${ok}，失败 ${fail}${skipped ? `，跳过 ${skipped}` : ''} / 共 ${total}${detailParts.length ? `（${detailParts.join('；')}）` : ''}${failedNames.length ? `（失败：${csShortList(failedNames)}）` : ''}${skippedNames.length ? `（跳过：${csShortList(skippedNames)}）` : ''}`;
         csSumToast(summaryMsg, fail + chatIssueCount, worldSkippedCount ? 'info' : 'success');
         return { ok, fail, skipped, total, cardUploaded, cardSkipped, chatsUploaded, worldEmbeddedCount, worldSkippedCount, chatIssueCount, failedNames, skippedNames };
         } finally { if (batchTok) endBatchProgress(batchTok); window.__csAllPushRunning = false; }
@@ -5543,8 +5784,8 @@ export function createCharChatAdapter(deps) {
             else ok++;
         }
         setStatus('');
-        endBatchProgress(batchTok); batchTok = null;
-        csSumToast(`云端导入完成：成功 ${ok}，失败 ${fail} / 共 ${total}${failedNames.length ? `（失败：${failedNames.join('、')}）` : ''}`, fail, 'success');
+        endBatchProgress(batchTok, { ok, fail, skipped:0, names:failedNames }); batchTok = null;
+        csSumToast(`云端导入结果：成功 ${ok}，失败 ${fail} / 共 ${total}${failedNames.length ? `（失败：${failedNames.join('、')}）` : ''}`, fail, 'success');
         return { ok, fail, failedNames };
         } finally { if (batchTok) endBatchProgress(batchTok); __csReleaseBusy(__lockTok); }
     }
@@ -5575,6 +5816,12 @@ export function createCharChatAdapter(deps) {
         if (!total) { toastr.warning('未选择要上传的角色'); return; }
         if (total > selKeys.length) setStatus(`选中项里有同名卡，已展开成 ${total} 张卡…`);
         setStatus(`正在上传选中角色：0/${total}…`);
+        const selectedTarget = __csCardBackendSig();
+        const selectedDuplicates = new Set(jobs.map(j=>j.name).filter((n,i,a)=>a.indexOf(n)!==i));
+        const stopRemaining = (start,reason) => {
+            for (const job of jobs.slice(start)) { skipLocal++; skipReasons.push({name:job.label,reason}); }
+            toastr.warning(reason);
+        };
         let batchTok = beginBatchProgress('正在上传选中角色', total);
         let ok = 0, fail = 0, skipLocal = 0, worldSkippedCount = 0, worldEmbeddedCount = 0;
         const skipReasons = []; // {name, reason}
@@ -5583,6 +5830,35 @@ export function createCharChatAdapter(deps) {
             if (typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree({ fresh: true });
             for (let i = 0; i < total; i++) {
                 if (i > 0 && typeof Gitee.warmGhTree === 'function') await Gitee.warmGhTree();
+                if (selectedTarget !== __csCardBackendSig()) { stopRemaining(i,'已切换仓库，剩余角色未上传。'); break; }
+                if (settings.ghBatchCommit === 'auto' && total-i >= 3) {
+                    const group = await tryCardGroup(jobs,i,selectedDuplicates,batchTok);
+                    if (selectedTarget !== __csCardBackendSig() && !group) {
+                        stopRemaining(i,'已切换仓库，剩余角色未上传。');
+                        break;
+                    }
+                    if (group) {
+                        const count = group.rows.length;
+                        if (group.error) {
+                            fail += count;
+                            for (const row of group.rows) failReasons.push({ name:row.name, reason:group.error.message });
+                        } else {
+                            ok += count;
+                            worldEmbeddedCount += group.rows.filter(r=>r.embedded).length;
+                        }
+                        i += count - 1;
+                        updateBatchProgress(batchTok,{current:i+1,itemName:jobs[i].label,done:ok,fail,skipped:skipLocal});
+                        if (group.error && !isBatchAmbiguousError(group.error)) {
+                            stopRemaining(i+1,'这批角色未能完成，已停止上传。请查看同步明细。');
+                            break;
+                        }
+                        if (group.error && isBatchAmbiguousError(group.error)) {
+                            stopRemaining(i+1,'无法确认是否已保存，已暂停剩余上传。请先核对云端。');
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 const { name, avatar, label } = jobs[i];
                 setStatus(`正在上传选中角色：${i + 1}/${total}（${label}）…`);
                 updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipLocal });
@@ -5600,11 +5876,16 @@ export function createCharChatAdapter(deps) {
                             worldSkippedCount++;
                         }
                     }
-                } catch (e) { fail++; failReasons.push({ name: label, reason: (e && e.message) || String(e) }); console.warn('[chat-sync] 角色上传失败', label, e); }
+                } catch (e) { fail++; failReasons.push({ name: label, reason: (e && e.message) || String(e) }); console.warn('[chat-sync] 角色上传失败', label, e);
+                    if (isBatchAmbiguousError(e)) {
+                        stopRemaining(i+1,'无法确认是否已保存，已暂停剩余上传。请先核对云端。');
+                        break;
+                    }
+                }
                 updateBatchProgress(batchTok, { current: i + 1, itemName: label, done: ok, fail, skipped: skipLocal });
             }
             setStatus('');
-            endBatchProgress(batchTok); batchTok = null;
+            endBatchProgress(batchTok, { ok, fail, skipped:skipLocal, extra:worldSkippedCount, names:[...failReasons,...skipReasons].map(x=>x.name+' · '+x.reason) }); batchTok = null;
             const embTxt = worldEmbeddedCount ? `，内置世界书随卡同步 ${worldEmbeddedCount}` : '';
             const wbTxt = worldSkippedCount ? `，世界书未上传 ${worldSkippedCount}` : '';
             const skipTxt = skipReasons.length ? `，跳过 ${skipLocal}（${csShortList(skipReasons.map(x=>`${x.name}:${x.reason}`))}）` : '';
@@ -5687,7 +5968,7 @@ export function createCharChatAdapter(deps) {
             }
         } catch (e) { console.warn('[chat-sync] 恢复原角色失败', e); }
         setStatus('');
-        endBatchProgress(batchTok); batchTok = null;
+        endBatchProgress(batchTok, { ok, fail, skipped:skipCloud, names:[...failedReasons.map(x=>x.name),...skipCloudNames] }); batchTok = null;
         const skipTxt = skipCloudNames.length ? `，跳过(云端无该角色) ${skipCloud}（${skipCloudNames.join('、')}）` : '';
         const failTxt = failedReasons.length ? `，失败 ${fail}（${failedReasons.map(x=>`${x.name}:${x.reason}`).join('、')}）` : '';
         csSumToast(`选中角色导入：成功 ${ok} / 共 ${total}${skipTxt}${failTxt}`, fail);   // ★0.13.38-⑧
@@ -5978,7 +6259,7 @@ export function createCharChatAdapter(deps) {
         const shaMap = await cloudShaMap(base);
         for (const fileName of fileNameList) {
             i++;
-            if (fileNameList.length > 1) { setStatus(`正在拉取角色「${charName}」聊天：${i}/${fileNameList.length}…`); showBusy(i, fileNameList.length, `拉取 ${charName}`, fileName); }
+            if (fileNameList.length > 1) { setStatus(`正在下载角色「${charName}」聊天：${i}/${fileNameList.length}…`); showBusy(i, fileNameList.length, `下载 ${charName}`, fileName); }
             const p = `${base}/${fileName}`;
             const cloudSha = shaMap.get(manifestPathOf(p)) || shaMap.get(p); // 分段聊天以 manifest sha 为指纹
             // 云端没变 且 (本地无绑定 或 本地文件还在) → 无新东西可拉。
@@ -6050,11 +6331,11 @@ export function createCharChatAdapter(deps) {
             }
         }
         saveSettingsDebounced();
-        const __pullHead = `✅ 已拉取 ${charName} 的聊天：新增/更新 ${importedCount} 个${skipped ? `，已最新跳过 ${skipped} 个` : ''}`;
+        const __pullHead = `✅ 已下载 ${charName} 的聊天：新增/更新 ${importedCount} 个${skipped ? `，已最新跳过 ${skipped} 个` : ''}`;
         if (unread.length) toastr.warning(`有 ${unread.length} 条聊天未能完整读取，已跳过：${csShortList(unread)}`);
         if (greetConflicts.length) {
             // ★0.13.48-v2：不静默 —— 带警示色点名（措辞只说明"没自动动"，让用户逐条选）
-            toastr.warning(`${__pullHead}，⚠ ${greetConflicts.length} 条开场白不是同一版（两边都已经聊过、没自动动）：${csShortList(greetConflicts)}——请点「导入当前聊天」逐条选一份`);
+            toastr.warning(`${__pullHead}，⚠ ${greetConflicts.length} 条开场白不是同一版（两边都已经聊过、没自动动）：${csShortList(greetConflicts)}——请点「导入至当前聊天」逐条选一份`);
         } else {
             toastr.success(__pullHead);
         }
@@ -6094,7 +6375,10 @@ export function createCharChatAdapter(deps) {
 
     // ============ 单「当前聊天」粒度的上传/下载（需求2+3：与「全部聊天」区分） ============
     // 只处理当前打开的这一个聊天文件，不动角色其它聊天。
+    // One digest predicts whether parallel reads will help. It never authorizes a write or skip.
+    let lastChatRead = null;
     async function pushCurrentChat(tokenIn = null) {
+        const initialBackend = __csCardBackendSig();
         const token = tokenIn || __syncEngine.createCancellationToken();
         const charName = currentCharName();
         if (!charName) { toastr.warning('当前没有打开的单人角色'); return false; }
@@ -6108,7 +6392,7 @@ export function createCharChatAdapter(deps) {
         if (token.isCancelled()) return false;
         if (!chatText) { toastr.warning('读取当前聊天失败'); return false; }
         const localMsgs = parseJsonlMessages(chatText);
-        if (!localMsgs.length) { toastr.info('当前聊天暂无可上传的楼层（空读保护，云端未改动）'); return false; }
+        if (!localMsgs.length) { toastr.info('当前聊天还没有读到消息，未上传。云端内容没有改变。'); return false; }
         // 同名多卡归属保护：写前核实云端该文件名是否归属当前卡（明确归他卡/查不清严禁读入覆盖或改属！）
         let preAccess;
         try {
@@ -6122,6 +6406,36 @@ export function createCharChatAdapter(deps) {
             toastr.warning(preAccess.message || '该云端聊天属于另一张同名角色卡，已跳过上传');
             return false;
         }
+        const batch = Boolean(Gitee.isBatchCommitEnabled?.());
+        const backend = initialBackend;
+        const checkTarget = () => {
+            if (token.isCancelled() || !Gitee.isBatchCommitEnabled?.() || backend !== __csCardBackendSig()) {
+                throw new Error('聊天或同步目标已变化，已停止本次上传');
+            }
+        };
+        const digest = await localChatDigest(chatText);
+        if (token.isCancelled()) return false;
+        const key = JSON.stringify([backend, curAvatar, p]);
+        const predictChange = batch && !preAccess.multi && lastChatRead?.key === key && lastChatRead.digest !== digest;
+        const pending = predictChange ? Gitee.captureBatchBase({scopedChat:true}).catch(() => null) : null;
+        const current = batch ? { checkTarget, pending, indexPath: `sync/${charName}/cards.json` } : undefined;
+        const confirmLocal = async (saved=false) => {
+            const changed = () => token.isCancelled() || backend !== __csCardBackendSig();
+            const moved = () => {
+                if (!tokenIn) toastr.info(saved ? '原聊天已保存到云端。已切换聊天，未标记当前聊天为已同步。' : '已切换聊天，本次检查已停止。');
+                return false;
+            };
+            if (changed()) return moved();
+            let same = false;
+            try {
+                const latest = await getChatContent(localName, charName, curAvatar);
+                same = Boolean(latest && await localChatDigest(latest) === digest);
+            } catch { /* Never mark a failed local read as synced. */ }
+            if (changed()) return moved();
+            if (same && batch) lastChatRead = { key, digest };
+            if (!same) toastr.info('同步期间本机聊天有变化，最新内容仍待同步');
+            return same;
+        };
         const cloud = await getCloudChat(p);
         if (token.isCancelled()) return false;
         const cloudMsgs = cloud ? parseJsonlMessages(cloud.content || '') : [];
@@ -6132,12 +6446,12 @@ export function createCharChatAdapter(deps) {
             window.__csConflictBusy = true;
             try { decision = await resolveUploadConflict(localMsgs, cloudMsgs, localName, null); }
             finally { window.__csConflictBusy = false; }
-            if (decision === 'skip') { __csMarkChatSynced(p); saveSettingsDebounced(); toastr.info(`当前聊天「${localName}」已是最新，无需上传`); return true; }
+            if (decision === 'skip') { if (!await confirmLocal()) return false; __csMarkChatSynced(p); saveSettingsDebounced(); if (!tokenIn) toastr.info(`当前聊天「${localName}」已是最新，无需上传`); return true; }
             if (String(decision).startsWith('skip_cloud')) {
                 const dn = Number(String(decision).split(':')[1] || 0);
                 toastr.info(dn > 0
-                    ? `检测到云端比本地多 ${dn} 层，本次上传已取消——需要云端新楼请点「导入当前聊天」拉回`
-                    : '云端的最新一楼比你多了几个分支（同一楼的不同版本），本次上传已取消——要拿回来请点「导入当前聊天」');
+                    ? `检测到云端比本地多 ${dn} 层，本次上传已取消——请点「导入至当前聊天」取回云端新消息`
+                    : '云端的最新一楼比你多了几个分支（同一楼的不同版本），本次上传已取消——要拿回来请点「导入至当前聊天」');
                 return false;
             }
             if (decision === 'cancel') { toastr.info('已取消上传'); return false; }
@@ -6161,26 +6475,34 @@ export function createCharChatAdapter(deps) {
                 return false;
             }
             setStatus(`正在同步当前聊天…`);
-            showBusy(0, 0, `上传 ${localName}`);
+            showBusy(0, 0, '上传当前聊天', localName, {mini:!!tokenIn,step:'正在上传聊天内容'});
+            if (backend !== __csCardBackendSig()) throw new Error('已切换仓库，请重新上传');
             if (decision === 'save_elsewhere' && cloud) await saveCloudChatCopy(charName, p, cloud, curAvatar);
+            const plan = !batch ? undefined : preAccess.multi || writeAccess.multi || decision === 'save_elsewhere'
+                ? { checkTarget } : { ...current, indexSha: writeAccess.indexSha };
             let newSha;
             if (decision === 'new') {
-                newSha = await putCloudChat(p, chatText, `sync chat ${localName}`, null);
+                newSha = await putCloudChat(p, chatText, `sync chat ${localName}`, null, plan);
             } else {
                 const headerObj = cloud ? parseHeader(cloud.content || chatText) : {};
                 const text = buildCloudUploadText(localMsgs, cloudMsgs, headerObj, decision);
-                newSha = await putCloudChat(p, text, `${decision === 'append' ? 'append' : 'sync chat'} ${localName}`, cloud);
+                newSha = await putCloudChat(p, text, `${decision === 'append' ? 'append' : 'sync chat'} ${localName}`, cloud, plan);
+            }
+            if (backend !== __csCardBackendSig()) {
+                toastr.warning('已切换仓库，请核对原仓库中的聊天和列表。');
+                return false;
             }
             settings.lastCloudSha[p] = newSha || settings.lastCloudSha[p];
-            __csMarkChatSynced(p);
             setLocalName(charName, p, localName);
             await upsertCloudChatList(charName, p.split('/').pop(), curAvatar);
             saveSettingsDebounced();
-            hideBusy();
             setStatus('');
-            toastr.success(`✅ 已同步当前聊天「${localName}」`);
+            if (!await confirmLocal(true)) return false;
+            __csMarkChatSynced(p);
+            saveSettingsDebounced();
+            if (!tokenIn) toastr.success(`✅ 已同步当前聊天「${localName}」`);
             return true;
-        } finally { setStatus(''); __csReleaseBusy(lockTok); }
+        } finally { hideBusy(); setStatus(''); __csReleaseBusy(lockTok); }
     }
 
     async function pullCurrentChat(tokenIn = null) {
@@ -6188,14 +6510,15 @@ export function createCharChatAdapter(deps) {
         const lockTok = __csTryBusy('pullCurrentChat');
         if (!lockTok) { toastr.warning('已有同步在进行中，本次跳过，稍后再试'); return false; }
         try {
-            if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+            if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
             const charName = currentCharName();
             if (!charName) { toastr.warning('当前没有打开的单人角色'); return false; }
             const localName = currentChatFileName();
             if (!localName) { toastr.warning('无法确定当前聊天'); return false; }
             const p = cloudPathOfLocal(charName, localName) || `sync/${charName}/chats/${localName.replace(/[\\\\/\\\\]/g, '_')}`;
-            setStatus(`正在拉取当前聊天…`);
-            showBusy(0, 0, `拉取 ${localName}`);
+            setStatus(`正在下载当前聊天…`);
+            const pullStep = step => showBusy(0,0,'下载当前聊天',localName,{mini:!!tokenIn,step});
+            pullStep('正在核对角色和聊天记录');
             // 本地是否已有该文件（修复：必须显式传入当前卡 avatar，防止同名多卡查错目录！）
             const c = ctx();
             const avatar = c.characters?.[c.characterId]?.avatar || '';
@@ -6209,14 +6532,14 @@ export function createCharChatAdapter(deps) {
                 toastr.warning(`核实同名卡聊天归属失败，已暂停导入：${(accessErr && accessErr.message) || accessErr}`);
                 return false;
             }
-            if (token.isCancelled()) { hideBusy(); setStatus(''); toastr.info('聊天已切换，本次没有导入'); return false; }
+            if (token.isCancelled()) { hideBusy(); setStatus(''); if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
             if (!readAccess.allowed) {
                 hideBusy(); setStatus('');
                 toastr.warning(readAccess.message || '该云端聊天属于另一张同名角色卡，已取消导入');
                 return false;
             }
             const localHas = ((c.characters?.[c.characterId] ? await getCharChatFileNames(charName, avatar) : []) || []).some((x) => x.file_name === localName);
-            if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+            if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
             const pullAccessGuard = {
                 preWrite: () => __ensureChatAccessForCard(charName, cloudFileName, avatar, 'write'),
                 postWrite: () => __ensureChatAccessForCard(charName, cloudFileName, avatar, 'read'),
@@ -6224,7 +6547,7 @@ export function createCharChatAdapter(deps) {
             let cloud;
             if (localHas) {
                 const localMsgs = await readLocalChatMsgs(avatar, localName).catch(() => null);
-                if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+                if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
                 // 读完本地后复核归属：拦截读本地期间另一张同名卡抢先认领（claimEarly）！
                 try {
                     const midAccess = await __ensureChatAccessForCard(charName, cloudFileName, avatar, 'read');
@@ -6238,34 +6561,37 @@ export function createCharChatAdapter(deps) {
                     toastr.warning(`复核同名卡聊天归属失败，已暂停导入：${(midErr && midErr.message) || midErr}`);
                     return false;
                 }
-                if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+                if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
+                pullStep('正在从云端读取聊天');
                 cloud = (Array.isArray(localMsgs) && localMsgs.length) ? await getCloudChatSmart(p, localMsgs) : await getCloudChat(p);
                 if (cloud && cloud.partial) console.log('[chat-sync] 智能取回:', JSON.stringify(cloud.partial));
             } else {
+                pullStep('正在从云端读取聊天');
                 cloud = await getCloudChat(p);
             }
-            if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
-            if (!cloud) { toastr.info('云端没有这条聊天，可以先在原设备上传'); return false; }
+            if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
+            if (!cloud) { if (!tokenIn) toastr.info('云端没有这条聊天，可以先在原设备上传'); return false; }
             if (localHas) {
                 try { if (typeof c.saveChat === 'function') await c.saveChat(); } catch (e) { console.warn('[chat-sync] pull前保存失败', e); }
-                if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+                if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
+                pullStep('正在核对并合并本地记录');
                 const merged = await pullMergeCloudSuperset(avatar, localName, cloud, p, token, pullAccessGuard);
                 hideBusy(); setStatus('');
                 if (merged && (merged.accessDenied || merged.accessDeniedAfterSave)) { toastr.warning(merged.message || '该云端聊天已被另一张同名角色卡认领，已取消导入'); return false; }
-                if (merged && (merged.cancelled || merged.cancelledAfterSave)) { toastr.info('聊天已切换，本次没有导入'); return false; }
+                if (merged && (merged.cancelled || merged.cancelledAfterSave)) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
                 if (merged && merged.blocked) { toastr.warning('检测到可能正在生成，已暂停自动补楼（等生成结束再导入一次即可）'); return false; }
-                if (merged && merged.cloudOlder) { toastr.info('云端这份只有开场白（和你本地不是同一版），没有比你新的楼层——这次没动任何一边'); return true; }
+                if (merged && merged.cloudOlder) { if (!tokenIn) toastr.info('云端这份只有开场白（和你本地不是同一版），没有比你新的楼层——这次没动任何一边'); return true; }
                 if (merged && merged.diverged) {
                     if (merged.greetConflict) {
-                        const r = await __csImportDivergedDialog(charName, p, cloud, localName, merged.diff, '⚠️ 导入当前聊天时发现聊天分叉');
-                        if (r === 'skip_local') toastr.info('已保留本地这份（云端未动）');
+                        const r = await __csImportDivergedDialog(charName, p, cloud, localName, merged.diff, '⚠️ 导入当前聊天时发现本机和云端的聊天内容不同');
+                        if (r === 'skip_local') if (!tokenIn) toastr.info('已保留本地这份（云端未动）');
                     } else {
                         try {
                             const d0 = merged.diff || {};
                             const lN = (d0.localTail || []).length, cN = (d0.cloudTail || []).length;
                             const detail = (lN && cN) ? `两边从第 ${Number(d0.common || 0) + 1} 楼开始各写各的（本地多 ${lN} 楼、云端多 ${cN} 楼）`
                                 : (lN ? `云端没有比你新的楼层（本地多 ${lN} 楼）` : (cN ? `本地没有比云端新的楼层（云端多 ${cN} 楼）` : '两边楼数一样但内容不同'));
-                            toastr.info(`本地和云端这份内容不一样：${detail}。这次没有自动动任何一边`);
+                            if (!tokenIn || !lN || cN) toastr.info(`本地和云端这份内容不一样：${detail}。这次没有自动动任何一边`);
                         } catch {
                             toastr.info('本地和云端这份内容不一样（各有各的楼层），这次没有自动动任何一边');
                         }
@@ -6274,11 +6600,11 @@ export function createCharChatAdapter(deps) {
                 }
                 if (merged && merged.branchMerged) { toastr.success(`✅ 已把云端那楼的 ${merged.branchMerged} 个版本并进来（楼层数不变，当前显示的是云端选的那一版）`); return true; }
                 if (merged) { const nowN = __csFloorCount(ctx().chat); const localN = merged.localCount ?? 0; const addedN = Math.max(0, nowN - localN); toastr.success(`✅ 已从云端补回当前聊天 ${addedN} 楼（补回前本地 ${localN} 楼 → 当前 ${nowN} 楼）`); return true; }
-                toastr.info('当前聊天已是最新');
+                if (!tokenIn) toastr.info('当前聊天已是最新');
                 return true;
             }
             // 本地没有该文件 → 导入为本地新聊天前同样通过 CAS 核实/锁定归属，防止与他卡认领竞态！
-            if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+            if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
             try {
                 const impAccess = await pullAccessGuard.preWrite();
                 if (!impAccess || !impAccess.allowed) {
@@ -6291,7 +6617,8 @@ export function createCharChatAdapter(deps) {
                 toastr.warning(`锁定同名卡聊天归属失败，已暂停导入：${(impErr && impErr.message) || impErr}`);
                 return false;
             }
-            if (token.isCancelled()) { toastr.info('聊天已切换，本次没有导入'); return false; }
+            if (token.isCancelled()) { if (!tokenIn) toastr.info('聊天已切换，本次没有导入'); return false; }
+            pullStep('正在保存到本地聊天列表');
             const jsonlContent = ensureChatJsonlHeader(cloud.content, c.name1, c.name2);
             const blob = new Blob([jsonlContent], { type: 'application/octet-stream' });
             const file = new File([blob], `import-chat.jsonl`, { type: 'application/octet-stream' });
@@ -6330,7 +6657,7 @@ export function createCharChatAdapter(deps) {
             hideBusy(); setStatus('');
             toastr.error('当前聊天导入失败');
             return false;
-        } finally { setStatus(''); __csReleaseBusy(lockTok); }
+        } finally { hideBusy(); setStatus(''); __csReleaseBusy(lockTok); }
     }
 
 
@@ -7510,7 +7837,7 @@ export function createCharChatAdapter(deps) {
                 // CUSTOM1 = 用云端(本地另存为分支); CUSTOM2 = 用本地(覆盖云端); default CUSTOM1
                 const CHOOSE_CLOUD = 1001, CHOOSE_LOCAL = 1002;
                 const choice = await Popup.show.confirm(
-                    '⚠️ 同步中发现聊天分叉',
+                    '⚠️ 同步中发现本机和云端的聊天内容不同',
                     '这个聊天在云端和本地各走了不同分支（公共 ' + diff.common + ' 层后：本地另有 ' + diff.localTail.length + ' 层，云端另有 ' + diff.cloudTail.length + ' 层）。',
                     {
                         defaultResult: CHOOSE_CLOUD,
@@ -7633,7 +7960,7 @@ export function createCharChatAdapter(deps) {
             ? `聊天「${knownLocal}」的开场白不是同一版（两台设备各选过一版），而且两边都已经聊过。<br>为免弄错，这一步不自动处理，请你选一份：`
             : `聊天「${knownLocal}」在云端和本地各走了不同分支（公共 ${d.common} 层后：本地另有 ${(d.localTail || []).length} 层，云端另有 ${(d.cloudTail || []).length} 层）。要保留哪边？`;
         const choice = await Popup.show.confirm(
-            title || '⚠️ 手动导入时发现聊天分叉',
+            title || '⚠️ 手动导入时发现本机和云端的聊天内容不同',
             bodyLine,
             {
                 defaultResult: CHOOSE_CLOUD,
@@ -7707,7 +8034,7 @@ export function createCharChatAdapter(deps) {
         }
         if (decision.action === 'diverged') {
             // ★0.13.48-v2：对话框抽成 __csImportDivergedDialog（与「导入当前聊天」共用；greetConflict 有专门文案）
-            const r = await __csImportDivergedDialog(charName, cloudPath, cloud, knownLocal, decision.diff, '⚠️ 手动导入时发现聊天分叉');
+            const r = await __csImportDivergedDialog(charName, cloudPath, cloud, knownLocal, decision.diff, '⚠️ 手动导入时发现本机和云端的聊天内容不同');
             if (r === 'skip_local') return { action: 'skip_local', count: 1 };
             return { action: 'import_cloud_as_new', count: 1 };
         }

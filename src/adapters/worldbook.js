@@ -2,9 +2,9 @@
 // 云端命名空间：worldbooks/<书名>.json （与绑卡世界书 sync/<角色>/world.json 分开）
 // 绑定卡的世界书 = 任一角色卡 data.extensions.world 引用过的 → 跳过，由角色包管理。
 
-import { gitBlobSha, jsonStableString } from '../shared/codec.js?b=0.15.2';
-import { recordDiag } from '../shared/errors.js?b=0.15.2';
-import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.2';
+import { gitBlobSha, jsonStableString } from '../shared/codec.js?b=0.15.3';
+import { recordDiag } from '../shared/errors.js?b=0.15.3';
+import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.3';
 
 export function skipLocalWorldbook(fail, failReasons, name, reason) {
     fail.push(name);

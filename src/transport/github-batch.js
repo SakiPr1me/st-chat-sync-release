@@ -19,8 +19,8 @@
 //      when disabled, on non-GitHub backends, on empty 0-commit repositories, or when a single
 //      object exceeds hard transaction bounds (GH_BATCH_LARGE_MAX_FILES / GH_BATCH_LARGE_MAX_BYTES).
 
-import { SyncError, recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.2';
-import { b64Encode, b64Decode, gitBlobSha } from '../shared/codec.js?b=0.15.2';
+import { SyncError, recordDiag, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.3';
+import { b64Encode, b64Decode, gitBlobSha } from '../shared/codec.js?b=0.15.3';
 
 export const GH_BATCH_MAX_FILES = 20;
 export const GH_BATCH_MAX_BYTES = 16 * 1024 * 1024;
@@ -75,6 +75,7 @@ function sanitizeDiagPath(p) {
 }
 
 export function createGitHubBatchPublisher({
+    bindCommitProgress,
     settings,
     gitBackend,
     evictChatsDirOf,
@@ -86,13 +87,13 @@ export function createGitHubBatchPublisher({
         return `${gitBackend.base}/repos/${settings.owner}/${settings.repo}`;
     }
 
-    function isEnabled() {
+    function isEnabled(group = false) {
         return Boolean(
             gitBackend
             && typeof gitBackend.isGithub === 'function'
             && gitBackend.isGithub()
             && settings
-            && settings.ghBatchCommit === true
+            && (settings.ghBatchCommit === true || (group === true && settings.ghBatchCommit === "auto"))
         );
     }
 
@@ -192,7 +193,8 @@ export function createGitHubBatchPublisher({
     }
 
     async function captureBatchBase(opts = {}) {
-        if (!isEnabled()) {
+        const allowGroup = opts?.group === true;
+        if (!isEnabled(allowGroup)) {
             return { disabled: true, emptyRepo: false };
         }
         const branch = (opts && opts.branch) ? String(opts.branch).trim() : await getDefaultBranch({ fresh: Boolean(opts && opts.freshBranch) });
@@ -217,7 +219,7 @@ export function createGitHubBatchPublisher({
         }
         let treeComplete = false;
         let treeMap = null;
-        if (!(opts && opts.skipTree)) {
+        if (!opts?.skipTree && !opts?.scopedChat) {
             try {
                 const treeUrl = `${repoApiBase()}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`;
                 const treeRes = await fetchJsonChecked(treeUrl, { method: 'GET', diagLabel: 'git-tree-base' });
@@ -251,13 +253,49 @@ export function createGitHubBatchPublisher({
             baseCommitSha,
             baseTreeSha: String(baseTreeSha).toLowerCase(),
             treeComplete,
+            scopedChat: opts?.scopedChat === true,
             treeMap,
         };
+    }
+
+    // Read only directories along this path, pinned to immutable tree IDs.
+    // Keep partial results separate from a complete repository snapshot.
+    const chatTrees = new Map();
+    async function chatEntry(root, path) {
+        let sha = root;
+        const segments = path.split('/');
+        for (let i = 0; i < segments.length; i++) {
+            const key = gitBackend.ghRepoKey() + '|' + sha;
+            let entries = chatTrees.get(key);
+            if (!entries) {
+                const {json} = await fetchJsonChecked(repoApiBase()+'/git/trees/'+sha,{method:'GET',diagLabel:'chat-directory'});
+                const invalid = () => new SyncError('无法完整核对聊天目录，已停止上传',{category:'integrity',code:'BATCH_CHAT_VERIFY'});
+                if (json?.sha !== sha || json.truncated !== false || !Array.isArray(json.tree)) throw invalid();
+                entries = new Map();
+                for (const e of json.tree) {
+                    if (!e || typeof e.path !== 'string' || !e.path || e.path.includes('/') || entries.has(e.path)
+                        || !isHex40(e.sha) || !['tree','blob','commit'].includes(e.type)) throw invalid();
+                    entries.set(e.path,e);
+                }
+                if (entries.size <= 2048) {
+                    if (chatTrees.size >= 12) chatTrees.delete(chatTrees.keys().next().value);
+                    chatTrees.set(key,entries);
+                }
+            }
+            const entry = entries.get(segments[i]);
+            if (!entry || i === segments.length-1) return entry;
+            if (entry.type !== 'tree') throw new SyncError('聊天目录已被其他文件占用',{category:'conflict',code:'BATCH_CHAT_VERIFY'});
+            sha = entry.sha;
+        }
     }
 
     async function getMetaAtBase(base, path) {
         const norm = normalizeRepoPath(path);
         if (!norm) throw new SyncError('文件路径无效', { category: 'integrity', code: 'BATCH_INVALID_PATH' });
+        if (base?.scopedChat) {
+            const e = await chatEntry(base.baseTreeSha,norm);
+            return e ? {exists:true,type:e.type,sha:e.sha,size:Number(e.size)||0} : {exists:false,type:null,sha:null,size:0};
+        }
         if (base && base.treeComplete && base.treeMap instanceof Map) {
             const e = base.treeMap.get(norm);
             if (!e) return { exists: false, type: null, sha: null, size: 0 };
@@ -394,7 +432,17 @@ export function createGitHubBatchPublisher({
     }
 
     async function commitBatch(plan) {
-        if (!isEnabled()) {
+        let observer;
+        try { observer = bindCommitProgress?.(); } catch { }
+        const report = value => { try { observer?.(value); } catch { } };
+        try { return await publish(plan,report); }
+        finally { report(''); }
+    }
+
+    async function publish(plan,report) {
+        report('正在核对云端版本');
+        const checkTarget = () => plan?.checkTarget?.();
+        if (!isEnabled(plan?.group === true && !!plan.baseSnapshot)) {
             throw new SyncError('GitHub 批量提交未启用', { category: 'unknown', code: 'BATCH_DISABLED', fallbackSingle: true });
         }
         if (!plan || !Array.isArray(plan.files) || !plan.files.length) {
@@ -441,7 +489,8 @@ export function createGitHubBatchPublisher({
                 }
                 const expectedSha = (await gitBlobSha(bytes)).toLowerCase();
                 const rawB64 = b64Encode(String(f.content === undefined || f.content === null ? '' : f.content));
-                prepared.push({ path: norm, kind: 'text', rawB64, expectedSha, byteLength: bytes.byteLength });
+                prepared.push({ path: norm, kind: 'text', rawB64, expectedSha, byteLength: bytes.byteLength,
+                    inline: plan.inlineChatText === true && typeof f.content === 'string' ? f.content : undefined });
             } else if (f.kind === 'base64') {
                 const cleanB64 = String(f.content || '').replace(/\s/g, '');
                 const estBytes = Math.floor((cleanB64.length * 3) / 4);
@@ -510,6 +559,7 @@ export function createGitHubBatchPublisher({
         }
 
         // Step 2: Verify ALL file-level preconditions against exact baseCommitSha BEFORE uploading any blob.
+        report('正在检查文件是否有改动');
         await verifyPreconditionsAtBase(base, plan.preconditions || []);
 
         // Step 3: Filter deletes against base (GitHub rejects sha:null on non-existent paths with 422)
@@ -527,10 +577,14 @@ export function createGitHubBatchPublisher({
         const conc = Math.max(1, Math.min(GH_BATCH_MAX_CONCURRENCY, Number(plan.maxBlobConcurrency) || GH_BATCH_DEFAULT_CONCURRENCY));
         const fileShas = {};
         const blobsToCreate = [];
+        const inline = new Map();
         for (const u of upserts) {
             const existingAtBase = (base.treeComplete && base.treeMap instanceof Map) ? base.treeMap.get(u.path) : null;
             if (existingAtBase && existingAtBase.type === 'blob' && existingAtBase.sha === u.expectedSha) {
                 // Exact identical blob already exists at this path in baseTreeSha: reuse without redundant POST /git/blobs.
+                fileShas[u.path] = u.expectedSha;
+            } else if (u.inline !== undefined && totalRawBytes <= 4 * 1024 * 1024 && (base.treeComplete || base.scopedChat)) {
+                inline.set(u.path, u.inline);
                 fileShas[u.path] = u.expectedSha;
             } else {
                 blobsToCreate.push(u);
@@ -545,6 +599,8 @@ export function createGitHubBatchPublisher({
                     const idx = nextIdx++;
                     const u = blobsToCreate[idx];
                     try {
+                        checkTarget();
+                        report('正在上传文件内容');
                         const sha = await createBlobVerified(u.rawB64, u.expectedSha, u.path);
                         fileShas[u.path] = sha;
                     } catch (e) {
@@ -572,7 +628,7 @@ export function createGitHubBatchPublisher({
                 path: u.path,
                 mode: '100644',
                 type: 'blob',
-                sha: fileShas[u.path],
+                ...(inline.has(u.path) ? { content: inline.get(u.path) } : { sha: fileShas[u.path] }),
             });
         }
         for (const d of effectiveDeletes) {
@@ -597,6 +653,8 @@ export function createGitHubBatchPublisher({
             };
         }
 
+        checkTarget();
+        report('正在上传文件清单和内容');
         const treeRes = await fetchJsonChecked(`${repoApiBase()}/git/trees`, {
             method: 'POST',
             noRetry: true,
@@ -612,7 +670,33 @@ export function createGitHubBatchPublisher({
             throw new SyncError('GitHub 创建增量目录树未返回有效校验值', { category: 'integrity', code: 'BATCH_INVALID_TREE' });
         }
 
+        // Inline text has no individual blob receipt. Verify the new tree before publishing it.
+        if (inline.size && base.scopedChat) {
+            for (const item of [...upserts,...effectiveDeletes]) {
+                checkTarget();
+                const entry = await chatEntry(newTreeSha,item.path);
+                if (effectiveDeletes.includes(item) ? !!entry : entry?.type !== 'blob' || entry.mode !== '100644' || entry.sha !== item.expectedSha) {
+                    throw new SyncError('聊天文件核对失败，未发布到云端',{category:'integrity',code:'BATCH_CHAT_VERIFY'});
+                }
+            }
+        } else if (inline.size) {
+            checkTarget();
+            const { json } = await fetchJsonChecked(`${repoApiBase()}/git/trees/${newTreeSha}?recursive=1`, {
+                method: 'GET', diagLabel: 'git-tree-verify',
+            });
+            const entries = json?.sha === newTreeSha && json.truncated === false && Array.isArray(json.tree) ? json.tree : [];
+            if (!entries.length || entries.some(e => !e?.path) || entries.length > 100000) {
+                throw new SyncError('聊天目录核验失败，已停止发布', { category: 'integrity', code: 'BATCH_CHAT_VERIFY' });
+            }
+            const seen = new Map(entries.map(e => [e.path, e]));
+            if (seen.size !== entries.length || effectiveDeletes.some(d => seen.has(d.path)) || upserts.some(u => {
+                const e = seen.get(u.path);
+                return e?.type !== 'blob' || e.mode !== '100644' || e.sha !== u.expectedSha;
+            })) throw new SyncError('聊天内容回读不一致，已停止发布', { category: 'integrity', code: 'BATCH_CHAT_VERIFY' });
+        }
         // Step 5: Create commit pinned to parents: [base.baseCommitSha].
+        checkTarget();
+        report('正在保存到 GitHub');
         const commitRes = await fetchJsonChecked(`${repoApiBase()}/git/commits`, {
             method: 'POST',
             noRetry: true,
@@ -632,6 +716,7 @@ export function createGitHubBatchPublisher({
         // Step 6: Pre-PATCH live head check — blocks concurrent branch advance OR earlier force-rewind before PATCH.
         // Note: GitHub REST PATCH /git/refs only accepts { sha, force: false } (no expectedOldSha CAS parameter),
         // so this narrows but cannot eliminate a force-push rewind to an ancestor occurring AFTER this read and BEFORE PATCH arrives.
+        report('正在确认其他设备有没有更新');
         const prePatchHead = await getLiveHeadSha(base.branch);
         if (prePatchHead.emptyRepo || prePatchHead.headSha !== base.baseCommitSha) {
             gitBackend.invalidateGhTree();
@@ -649,7 +734,9 @@ export function createGitHubBatchPublisher({
         const refPatchUrl = `${repoApiBase()}/git/refs/heads/${encRefSegment(base.branch)}`;
         let patchResp = null;
         let patchErr = null;
+        checkTarget();
         try {
+            report('正在等待 GitHub 确认');
             patchResp = await rawFetch(refPatchUrl, {
                 method: 'PATCH',
                 body: JSON.stringify({ sha: newCommitSha, force: false }),
@@ -706,6 +793,7 @@ export function createGitHubBatchPublisher({
         // Lost-ack / 5xx / timeout / network drop / malformed 200 after newCommitSha was created:
         // Probe GET /git/ref + GET /compare BEFORE returning or falling back!
         gitBackend.invalidateGhTree();
+        report('未收到确认，正在核对云端结果');
         const probe = await probeRefOutcome(base.branch, base.baseCommitSha, newCommitSha);
         if (probe.state === 'applied') {
             return finalizeApplied(true);

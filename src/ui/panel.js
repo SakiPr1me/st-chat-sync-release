@@ -1,22 +1,22 @@
 // 设置面板 UI 渲染、差异徽章、云端占用、连接槽位管理、事件接线与一键脱敏诊断入口
 // 保持全部原有交互、DOM ID 与 #cs_pull_sel / #cs_pull_all 按钮覆盖授权语义。
 
-import { createSelfUpdater } from '../../self-update.js?b=0.15.2';
-import { recordDiag } from '../shared/errors.js?b=0.15.2';
-import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.2';
+import { createSelfUpdater } from '../../self-update.js?b=0.15.3';
+import { recordDiag } from '../shared/errors.js?b=0.15.3';
+import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.3';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION,
     CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH,
-} from '../shared/state.js?b=0.15.2';
-import { __csCfApiMsg } from '../transport/interface.js?b=0.15.2';
-import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.2';
-import { __csFloorCount } from '../core/chat-merge.js?b=0.15.2';
-import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.2';
-import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.2';
+} from '../shared/state.js?b=0.15.3';
+import { __csCfApiMsg } from '../transport/interface.js?b=0.15.3';
+import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.3';
+import { __csFloorCount } from '../core/chat-merge.js?b=0.15.3';
+import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.3';
+import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.3';
 import {
     CONN_PRESET_GROUPS, THEME_CLOUD_DIR, REGEX_CLOUD_DIR, API_CLOUD_DIR,
-} from '../adapters/config-items.js?b=0.15.2';
-import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.2';
+} from '../adapters/config-items.js?b=0.15.3';
+import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.3';
 
 export function createPanelUi(deps) {
     const {
@@ -370,7 +370,7 @@ export function createPanelUi(deps) {
         const platName = csPlatformName();
         let lastConn = '—';
         try { if (settings.lastConnectAt) { const d = new Date(settings.lastConnectAt); lastConn = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; } } catch { }
-        el.innerHTML = `<b>🌐 仓库槽位：</b>${escapeHtml(platName)} · ${escapeHtml(curRepo)} · 最近连接 ${lastConn}<br><div id="cs_usage" style="opacity:.75;margin-top:5px">📦 云端占用统计中…</div><div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:5px"><b style="color:var(--SmartThemeQuoteColor,#f0a35e)">🟢 插件版本 v${PLUGIN_VERSION}</b><span id="${'cs_upd_slot'}"></span><button id="cs_chk_manual" class="cs-chk-btn" type="button" title="手动检测是否有新版本">检测更新</button></div><label style="display:flex!important;align-items:center;gap:4px;font-size:1em;margin-top:5px;white-space:nowrap;width:auto;cursor:pointer" title="启动时自动更新，聊天或同步结束后刷新页面"><input type="checkbox" id="cs_auto_upd" style="margin:0;flex:none;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.autoUpdate ? 'checked' : ''}><span>自动更新插件至最新</span></label>`;
+        el.innerHTML = `<b>🌐 当前云端连接：</b>${escapeHtml(platName)} · ${escapeHtml(curRepo)} · 最近连接 ${lastConn}<br><div id="cs_usage" style="opacity:.75;margin-top:5px">📦 云端占用统计中…</div><div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:5px"><b style="color:var(--SmartThemeQuoteColor,#f0a35e)">🟢 插件版本 v${PLUGIN_VERSION}</b><span id="${'cs_upd_slot'}"></span><button id="cs_chk_manual" class="cs-chk-btn" type="button" title="手动检测是否有新版本">检测更新</button><button id="cs_recent_notes" type="button" class="cs-chk-btn">最近同步提醒</button></div><label style="display:flex!important;align-items:center;gap:4px;font-size:1em;margin-top:5px;white-space:nowrap;width:auto;cursor:pointer" title="启动时自动更新，聊天或同步结束后刷新页面"><input type="checkbox" id="cs_auto_upd" style="margin:0;flex:none;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.autoUpdate ? 'checked' : ''}><span>自动更新云同步插件</span></label><div class="cs-hint" style="white-space:normal">开启后，插件更新成功会在聊天和同步结束后自动刷新页面。想自己决定何时更新，可以关闭。</div>`;
         const slot2 = document.getElementById('cs_slot2');
         if (slot2) {
             const arr = Array.isArray(settings.connSlots) ? settings.connSlots : [];
@@ -382,11 +382,11 @@ export function createPanelUi(deps) {
                 const key = String(x.platform || '') + '|' + x.repo;
                 return `<option value="${i}" ${key === curKey ? 'selected' : ''}>${escapeHtml(nm)}</option>`;
             }).join('');
-            slot2.innerHTML = `<b>📦 槽位：</b>${escapeHtml(platName)} · ${escapeHtml(curRepo)} · 最近连接 ${lastConn}` +
+            slot2.innerHTML = `<b>切换已保存的连接</b>` +
                 (arr.length ? `<div style="display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:nowrap">
                     <select id="cs_slot_sel" style="flex:1;min-width:0;font-size:.95em;padding:6px 10px">${opts}</select>
-                    <button type="button" id="cs_slot_del" class="cs-btn" style="padding:7px 14px;font-size:.9em;flex:none" title="删除当前选中的槽位">🗑 删除</button>
-                </div>` : '<div style="font-size:.8em;opacity:.7;margin-top:2px">保存配置后自动存为槽位，可下拉切换</div>');
+                    <button type="button" id="cs_slot_del" class="cs-btn" style="padding:7px 14px;font-size:.9em;flex:none" title="删除这个连接记录">🗑 删除</button>
+                </div>` : '<div style="font-size:.8em;opacity:.7;margin-top:2px">保存后会记住这个连接，方便以后切换。</div>');
             const ss2 = document.getElementById('cs_slot_sel');
             if (ss2) ss2.addEventListener('change', () => window.__csApplySlot(Number(ss2.value)));
             const sd2 = document.getElementById('cs_slot_del');
@@ -396,6 +396,8 @@ export function createPanelUi(deps) {
         __fillCloudUsage();
         try {
             __csPaintUpdateStatus();
+            const notes = document.getElementById('cs_recent_notes');
+            if (notes) notes.onclick = () => deps.viewSyncNotes();
             const _ck = document.getElementById('cs_chk_manual');
             if (_ck && !_ck.dataset.bound) {
                 _ck.dataset.bound = '1';
@@ -493,12 +495,12 @@ export function createPanelUi(deps) {
                             </div>
                             <div class="cs-sep" id="${id}_sep_before_token"></div>
                             <div id="${id}_token_row">
-                            <label class="cs-label" for="${id}_token">访问令牌 token（点右侧 ❓ 看各平台图文获取教程）</label>
+                            <label class="cs-label" for="${id}_token">访问令牌（点右侧 ❓ 查看获取方法）</label>
                             <div style="display:flex;gap:4px;align-items:center">
                                 <input id="${id}_token" type="password" class="text_pole" style="flex:1;min-width:0;box-sizing:border-box" placeholder="粘贴你的私人令牌" value="${escapeHtml(settings.token)}" autocomplete="off">
                                 <button id="${id}_token_eye" type="button" class="cs-btn" style="flex:none;padding:2px 8px" title="点击查看/隐藏令牌（检查有没有复制漏/多）">👁</button>
                                 <button id="${id}_token_copy" type="button" class="cs-btn" style="flex:none;padding:2px 8px" title="复制当前令牌到剪贴板">📋</button>
-                                <button id="${id}_token_help" type="button" class="cs-btn" style="flex:none;padding:2px 8px" title="获取口令图文指引（含各平台直达链接与最长有效期）">❓</button>
+                                <button id="${id}_token_help" type="button" class="cs-btn" style="flex:none;padding:2px 8px" title="查看访问令牌获取方法（含各平台直达链接与最长有效期）">❓</button>
                             </div>
                             </div>
                             <div id="${id}_cf_row" style="display:none">
@@ -523,7 +525,13 @@ export function createPanelUi(deps) {
                             </div>
                             </div>
                             <div id="${id}_gh_batch_row" style="margin-top:6px;display:${String(settings.backend || '') !== 'cf' && (String(settings.server || '').includes('github') || (!settings.server && !settings.owner)) ? '' : 'none'}">
-                                <label style="display:flex!important;align-items:center;gap:6px;font-size:.88em;cursor:pointer" title="使用 GitHub Git Data API 把同一批文件合并成 1 次原子提交（可随时关闭回到普通逐文件模式）"><input type="checkbox" id="cs_gh_batch_commit" style="margin:0;flex:none;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.ghBatchCommit === true ? 'checked' : ''}><span>GitHub 批量原子提交（实验 · 减少提交次数、多文件原子一致）</span></label>
+                                <label for="cs_gh_batch_commit">GitHub 上传方式</label>
+                                <select id="cs_gh_batch_commit" class="text_pole" style="width:100%;max-width:100%">
+                                  <option value="auto" ${settings.ghBatchCommit === 'auto' ? 'selected' : ''}>智能选择（推荐）</option>
+                                  <option value="off" ${settings.ghBatchCommit === false ? 'selected' : ''}>普通上传</option>
+                                  <option value="on" ${settings.ghBatchCommit === true ? 'selected' : ''}>尽量合并上传（试用）</option>
+                                </select>
+                                <div style="font-size:.85em;margin-top:4px">智能选择会在上传多张角色卡或多份新聊天时，尽量把文件合在一起传。日常聊天用普通上传。试用模式也会合并单聊文件，可能更慢。<br>换设备后，用智能选择批量上传时，如果角色卡版本不同，会先保留云端的卡。请打开对应角色，单独上传并确认是否覆盖。</div>
                             </div>
                             <div class="cs-row" style="margin-top:8px">
                                 <button id="${id}_test" type="button" class="cs-btn">连接</button>
@@ -540,15 +548,16 @@ export function createPanelUi(deps) {
                         <div class="cs-body">
                             <label style="display:flex!important;align-items:center;gap:6px;font-size:.92em;margin-bottom:4px;cursor:pointer"><input type="checkbox" id="cs_float_enabled" style="margin:0;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.floatEnabled === false ? '' : 'checked'}><span>开启悬浮球🌐</span></label>
                             <label style="display:flex!important;align-items:center;gap:6px;font-size:.92em;margin-bottom:4px;cursor:pointer"><input type="checkbox" id="cs_branch_hud_enabled" style="margin:0;accent-color:var(--SmartThemeQuoteColor,#f0a35e)" ${settings.branchHud === false ? '' : 'checked'}><span>常驻分支悬浮条（聊天区左下角 ‹数字›）</span></label>
+                            <p class="cs-hint" style="margin:6px 0 10px;line-height:1.6;overflow-wrap:anywhere">常用快捷操作可以打开悬浮球。分支条用于切换同一楼的不同回复，不用这个功能可以关闭。</p>
                             <div class="cs-sep"></div>
-                            <div style="font-size:.85em;font-weight:700;margin:4px 0 2px;opacity:.9">功能型（点图标直接执行）</div>
+                            <div style="font-size:.85em;font-weight:700;margin:4px 0 2px;opacity:.9">直接操作 · 点击就开始同步，担心误触可取消勾选</div>
                             <label style="display:flex!important;align-items:center;gap:5px;font-size:.85em;margin:2px 0;cursor:pointer"><input type="checkbox" id="cs_float_upload" style="margin:0" ${settings.floatUploadChat === false ? '' : 'checked'}><span style="color:#6fce6f;font-weight:600">悬浮球「上传当前聊天」</span></label>
                             <label style="display:flex!important;align-items:center;gap:5px;font-size:.85em;margin:2px 0;cursor:pointer"><input type="checkbox" id="cs_float_import" style="margin:0" ${settings.floatImportChat === false ? '' : 'checked'}><span style="color:#6fbcf6;font-weight:600">悬浮球「导入至当前聊天」</span></label>
                             <div class="cs-sep"></div>
-                            <div style="font-size:.85em;font-weight:700;margin:4px 0 2px;opacity:.9">面板型（点图标打开对应页面）</div>
+                            <div style="font-size:.85em;font-weight:700;margin:4px 0 2px;opacity:.9">打开面板 · 只打开对应页面，不会立即同步</div>
                             ${CS_FLOAT_PAGES.map((p) => `<label style="display:flex!important;align-items:center;gap:5px;font-size:.85em;margin:2px 0;cursor:pointer"><input type="checkbox" id="cs_fpg_${p.key}" style="margin:0" ${settings.floatPages && settings.floatPages[p.key] === false ? '' : 'checked'}><span>悬浮球「${p.label}」</span></label>`).join('')}
                             <div class="cs-sep"></div>
-                            <div style="font-size:.85em;font-weight:700;margin:4px 0 2px;opacity:.9">拓展菜单（左下角拓展菜单入口）</div>
+                            <div style="font-size:.85em;font-weight:700;margin:4px 0 2px;opacity:.9">左下角扩展菜单 · 不用悬浮球也能添加快捷入口</div>
                             <label style="display:flex!important;align-items:center;gap:5px;font-size:.85em;margin:2px 0;cursor:pointer"><input type="checkbox" id="cs_menu_upload" style="margin:0" ${settings.menuUploadChat === false ? '' : 'checked'}><span style="color:#6fce6f;font-weight:600">菜单「上传当前聊天」</span></label>
                             <label style="display:flex!important;align-items:center;gap:5px;font-size:.85em;margin:2px 0;cursor:pointer"><input type="checkbox" id="cs_menu_import" style="margin:0" ${settings.menuImportChat === false ? '' : 'checked'}><span style="color:#6fbcf6;font-weight:600">菜单「导入至当前聊天」</span></label>
                         </div>
@@ -560,14 +569,14 @@ export function createPanelUi(deps) {
                         <summary><i class="fa-solid fa-comments cs-ico" aria-hidden="true"></i>当前聊天 / 角色</summary>
                         <div class="cs-body">
                             <div id="${id}_char_display" class="cs-current">当前角色：<b>${escapeHtml(charName || '（未打开单人角色）')}</b>${worldName ? `<br>绑定世界书：<b>${escapeHtml(worldName)}</b>` : ''}</div>
-                            <p class="cs-hint" style="margin:6px 0 2px">当前聊天（增量上传 / 导入）</p>
+                            <p class="cs-hint" style="margin:6px 0 2px">只同步当前这份聊天。上传到云端，或从云端下载并合并到本机。</p>
                             <div class="cs-row" style="margin-top:4px">
                                 <button id="${id}_push_chat" type="button" class="cs-btn cs-eq">📤 上传当前聊天</button>
                                 <button id="${id}_pull_chat" type="button" class="cs-btn cs-eq">📥 导入至当前聊天</button>
                             </div>
-                            <p class="cs-hint" style="margin:6px 0 2px">该角色全部聊天（增量上传 / 导入）</p>
+                            <p class="cs-hint" style="margin:6px 0 2px">上传包含角色卡、关联世界书和全部聊天。导入只取回这位角色的聊天。</p>
                             <div class="cs-row" id="${id}_char_actions" style="margin-top:4px">
-                                <button id="${id}_push_char" type="button" class="cs-btn cs-eq">📤 上传角色全部聊天</button>
+                                <button id="${id}_push_char" type="button" class="cs-btn cs-eq">📤 上传角色和聊天</button>
                                 <button id="${id}_pull_char" type="button" class="cs-btn cs-eq">📥 导入角色全部聊天</button>
                             </div>
                         </div>
@@ -576,9 +585,9 @@ export function createPanelUi(deps) {
 
                     <div class="cs-card">
                         <details class="cs-fold">
-                        <summary><i class="fa-solid fa-cloud-arrow-up cs-ico" aria-hidden="true"></i>其它聊天 / 角色</summary>
+                        <summary><i class="fa-solid fa-cloud-arrow-up cs-ico" aria-hidden="true"></i>批量管理角色</summary>
                         <div class="cs-body">
-                            <p class="cs-hint" style="margin-bottom:4px">把本地角色整包/聊天上传到云端，或从云端导入/删除。</p>
+                            <p class="cs-hint" style="margin-bottom:4px">换设备时可导入全部角色、关联世界书和聊天。同名的关联世界书可能被覆盖，建议先备份。只同步几张卡请在下方勾选。</p>
                             <div class="cs-row" style="margin-top:6px">
                                 <button id="${id}_push_all" type="button" class="cs-btn cs-eq">📤 上传全部角色</button>
                                 <button id="${id}_pull_all" type="button" class="cs-btn cs-eq">📥 导入全部云端角色</button>
@@ -598,13 +607,13 @@ export function createPanelUi(deps) {
                             </div>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <button id="${id}_del_sel" type="button" class="cs-btn cs-danger-btn cs-eq" title="删除选中的角色(本地视图删本地/云端视图删云端)">🗑 删除选中</button>
-                                <button id="${id}_del_both" type="button" class="cs-btn cs-danger-btn cs-eq" title="同时删除本地与云端选中的角色：本地=卡+全部聊天+绑定世界书(未被其他角色引用时)，云端=整个 sync/名/ 目录。双端均不可恢复">🗑 删除双端</button>
+                                <button id="${id}_del_both" type="button" class="cs-btn cs-danger-btn cs-eq" title="永久删除本机角色卡、全部聊天和独占的关联世界书，以及该角色的整个云端目录。无法恢复。">🗑 本机和云端一起删</button>
                             </div>
                             <p id="${id}_delete_target" class="cs-hint" style="margin:3px 0 0"></p>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <span style="display:inline-flex;gap:4px;flex-wrap:wrap">
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_roles_list" data-flt="全部" style="padding:1px 8px;font-size:.72em">全部</button>
-                                    <button type="button" class="cs-btn cs-flt" data-target="cs_roles_list" data-flt="双端" style="padding:1px 8px;font-size:.72em">双端</button>
+                                    <button type="button" class="cs-btn cs-flt" data-target="cs_roles_list" data-flt="双端" style="padding:1px 8px;font-size:.72em">两边都有</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_roles_list" data-flt="仅本地" style="padding:1px 8px;font-size:.72em">仅本地</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_roles_list" data-flt="仅云端" style="padding:1px 8px;font-size:.72em">仅云端</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_roles_list" data-flt="本地新" style="padding:1px 8px;font-size:.72em" title="本机内容比云端新(需差异徽章支持的分项)">本地新</button>
@@ -635,12 +644,12 @@ export function createPanelUi(deps) {
                             </div>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <button id="${id}_wb_del" type="button" class="cs-btn cs-danger-btn cs-eq" title="删除选中的全局世界书(本地视图删本地/云端视图删云端)">🗑 删除选中世界书</button>
-                                <button id="${id}_wb_del_both" type="button" class="cs-btn cs-danger-btn cs-eq" title="同时删除本地与云端选中的全局世界书：本地 deleteWorldInfo + 云端 worldbooks/名.json。双端均不可恢复">🗑 删除双端</button>
+                                <button id="${id}_wb_del_both" type="button" class="cs-btn cs-danger-btn cs-eq" title="永久删除本机和云端选中的世界书，无法恢复。">🗑 本机和云端一起删</button>
                             </div>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <span style="display:inline-flex;gap:4px;flex-wrap:wrap">
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_wb_list" data-flt="全部" style="padding:1px 8px;font-size:.72em">全部</button>
-                                    <button type="button" class="cs-btn cs-flt" data-target="cs_wb_list" data-flt="双端" style="padding:1px 8px;font-size:.72em">双端</button>
+                                    <button type="button" class="cs-btn cs-flt" data-target="cs_wb_list" data-flt="双端" style="padding:1px 8px;font-size:.72em">两边都有</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_wb_list" data-flt="仅本地" style="padding:1px 8px;font-size:.72em">仅本地</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_wb_list" data-flt="仅云端" style="padding:1px 8px;font-size:.72em">仅云端</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_wb_list" data-flt="本地新" style="padding:1px 8px;font-size:.72em" title="本机内容比云端新(需差异徽章支持的分项)">本地新</button>
@@ -689,14 +698,14 @@ export function createPanelUi(deps) {
                             <!-- 0.12.137 7个分项 tab 拆 4+3 两行, 各按钮等宽铺满整齐 -->
                             <div class="cs-row" style="align-items:center;margin-top:4px">
                                 <button id="${id}_cfg_tab_conn" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="conn">预设</button>
-                                <button id="${id}_cfg_tab_user" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="user">User人设</button>
+                                <button id="${id}_cfg_tab_user" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="user">我的人设</button>
                                 <button id="${id}_cfg_tab_regex" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="regex">全局正则</button>
                                 <button id="${id}_cfg_tab_theme" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="theme">主题</button>
                             </div>
                             <div class="cs-row" style="align-items:center;margin-top:4px">
                                 <button id="${id}_cfg_tab_ext" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="ext">拓展插件</button>
                                 <button id="${id}_cfg_tab_thp" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="thp">酒馆助手</button>
-                                <button id="${id}_cfg_tab_api" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="api" title="API连接配置(新建API配置保存的那份: 端点/模型/密钥引用等)">Api</button>
+                                <button id="${id}_cfg_tab_api" type="button" class="cs-btn cs-tab cs-eq" data-cfgtab="api" title="API连接配置(新建API配置保存的那份: 端点/模型/密钥引用等)">API 连接</button>
                             </div>
                             <div class="cs-row" style="align-items:center;margin-top:4px;flex-wrap:wrap">
                                 <button id="${id}_cfg_local" type="button" class="cs-btn cs-btn-local"><i class="fa-solid fa-rotate" aria-hidden="true"></i> 本地配置</button>
@@ -713,12 +722,12 @@ export function createPanelUi(deps) {
                             </div>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <button id="${id}_cfg_del" type="button" class="cs-btn cs-danger-btn cs-eq" title="删除选中的配置项(本地视图删本地/云端视图删云端)">🗑 删除选中</button>
-                                <button id="${id}_cfg_del_both" type="button" class="cs-btn cs-danger-btn cs-eq" title="同时删除本地与云端选中的配置项(当前分项)。仅一端存在的自动删存在端，另一端跳过。双端均不可恢复">🗑 删除双端</button>
+                                <button id="${id}_cfg_del_both" type="button" class="cs-btn cs-danger-btn cs-eq" title="同时删除本地与云端选中的配置项(当前分项)。仅一端存在的自动删存在端，另一端跳过。删除后无法恢复">🗑 本机和云端一起删</button>
                             </div>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <span id="${id}_cfg_filter" style="display:inline-flex;gap:4px;flex-wrap:wrap">
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_cfg_list" data-flt="全部" style="padding:1px 8px;font-size:.72em">全部</button>
-                                    <button type="button" class="cs-btn cs-flt" data-target="cs_cfg_list" data-flt="双端" style="padding:1px 8px;font-size:.72em">双端</button>
+                                    <button type="button" class="cs-btn cs-flt" data-target="cs_cfg_list" data-flt="双端" style="padding:1px 8px;font-size:.72em">两边都有</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_cfg_list" data-flt="仅本地" style="padding:1px 8px;font-size:.72em">仅本地</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_cfg_list" data-flt="仅云端" style="padding:1px 8px;font-size:.72em">仅云端</button>
                                     <button type="button" class="cs-btn cs-flt" data-target="cs_cfg_list" data-flt="本地新" style="padding:1px 8px;font-size:.72em" title="本机内容比云端新(需差异徽章支持的分项)">本地新</button>
@@ -739,6 +748,7 @@ export function createPanelUi(deps) {
                             <div id="${id}_pkg_section" style="display:none">
                             <div class="cs-sep"></div>
                             <div class="cs-label">ST → TT 转移</div>
+                            <p class="cs-hint" style="margin:6px 0 10px;line-height:1.6;overflow-wrap:anywhere">换设备时使用。整包包含聊天、角色、设置和旧备份。导入会覆盖本机同路径文件，请先备份。日常同步不需要打包。</p>
                             <div class="cs-row" style="margin-top:4px;flex-wrap:wrap;align-items:center">
                                 <button id="${id}_cfg_pack_upload" type="button" class="cs-btn cs-eq" title="打包的是 ST 整套数据（角色卡/聊天/世界书/预设/主题/界面设置），会连 ST 自己的旧备份一起打进去、所以包比较大（常见几百 MB）；介意占空间就用上面各分页手动勾选上传/导入。">⬆ ST 打包</button>
                                 <button id="${id}_cfg_full_restore" type="button" class="cs-btn cs-danger-btn cs-eq" title="打包的是 ST 整套数据（角色卡/聊天/世界书/预设/主题/界面设置），会连 ST 自己的旧备份一起打进去、所以包比较大（常见几百 MB）；介意占空间就用上面各分页手动勾选上传/导入。">⬇ TT 下载并导入</button>
@@ -761,16 +771,18 @@ export function createPanelUi(deps) {
                         <details class="cs-fold">
                         <summary><i class="fa-solid fa-gear cs-ico" aria-hidden="true"></i>自动同步/备份</summary>
                         <div class="cs-body">
-                            <div class="cs-group-title">· 自动拉取当前聊天</div>
+                            <div class="cs-group-title">· 自动下载当前聊天</div>
                             <div style="display:flex;flex-direction:column;gap:6px">
-                                <label class="checkbox_label"><input id="${id}_chk_open" type="checkbox" ${settings.autoSyncOnOpen ? 'checked' : ''}> 打开角色时自动拉取一次</label>
+                                <label class="checkbox_label"><input id="${id}_chk_open" type="checkbox" ${settings.autoSyncOnOpen ? 'checked' : ''}> 打开角色或切换聊天时检查云端更新</label>
+                            <p class="cs-hint" style="margin:6px 0 10px;line-height:1.6;overflow-wrap:anywhere">经常换设备，建议开启。打开聊天时会尝试取回云端新消息。只想手动导入就关闭。</p>
                             </div>
                             <div class="cs-sep"></div>
                             <div class="cs-group-title">· 自动上传当前聊天</div>
                             <div style="display:flex;flex-direction:column;gap:6px">
-                                <label class="checkbox_label"><input id="${id}_chk_switch" type="checkbox" ${settings.autoSyncOnSwitch ? 'checked' : ''}> 切换角色/聊天（含新聊天）时</label>
-                                <label class="checkbox_label"><input id="${id}_chk_send" type="checkbox" ${settings.autoSyncOnSend ? 'checked' : ''}> 用户发送消息后</label>
-                                <label class="checkbox_label"><input id="${id}_chk_reply" type="checkbox" ${settings.autoSyncOnReply ? 'checked' : ''}> AI回复完（<input id="${id}_reply_wait" type="number" min="1" max="600" step="1" value="${Number(settings.autoSyncReplyWaitSec) || 20}" style="width:64px;font-size:.85em;text-align:center;padding:0 4px;margin:0 3px" title="无重roll判定窗口(秒), 1-600"> 秒内没有重roll）</label>
+                                <label class="checkbox_label"><input id="${id}_chk_switch" type="checkbox" ${settings.autoSyncOnSwitch ? 'checked' : ''}> 打开聊天时自动上传本机内容</label>
+                                <label class="checkbox_label"><input id="${id}_chk_send" type="checkbox" ${settings.autoSyncOnSend ? 'checked' : ''}> 我发出消息后上传</label>
+                                <label class="checkbox_label"><input id="${id}_chk_reply" type="checkbox" ${settings.autoSyncOnReply ? 'checked' : ''}> AI 回复后等待 <input id="${id}_reply_wait" type="number" min="1" max="600" step="1" value="${Number(settings.autoSyncReplyWaitSec) || 20}" style="width:64px;font-size:.85em;text-align:center;padding:0 4px;margin:0 3px" title="等待时间可设为 1 到 600 秒"> 秒再上传</label>
+                            <p class="cs-hint" style="margin:6px 0 10px;line-height:1.6;overflow-wrap:anywhere">日常聊天建议只开「AI 回复后上传」。经常重新生成，可以多等几秒。想把自己刚发的消息也及时备份，再开发送后上传。切换时上传新打开的聊天。要备份刚聊完的消息，请等上传结束再切换。</p>
                             </div>
                             <div class="cs-sep"></div>
                             <div class="cs-row" style="margin-top:4px;align-items:center">
@@ -1560,7 +1572,7 @@ export function createPanelUi(deps) {
             eye.textContent = show ? '🙈' : '👁';
             eye.title = show ? '点击隐藏令牌' : '点击查看令牌';
         });
-        // 0.12.49 复制令牌 + 获取口令图文指引
+        // 0.12.49 复制令牌 + 查看访问令牌获取方法
         $('cs_token_copy')?.addEventListener('click', async () => {
             const v = (document.getElementById('cs_token') || {}).value || '';
             if (!v) { toastr.warning('令牌是空的——先粘贴/填写令牌再复制'); return; }
@@ -1739,32 +1751,37 @@ export function createPanelUi(deps) {
                 }
             }
         });
-        $('cs_push_chat')?.addEventListener('click', async () => {
-            showBusy(0, 0, '上传当前聊天…');
+        $('cs_push_chat')?.addEventListener('click', async (event) => {
+            const button = event.currentTarget;
+            if (button.disabled) return;
+            button.disabled = true;
+            try {
+            showBusy(0, 0, '上传当前聊天', undefined, {step:'正在比对本地和云端记录'});
             const st = $('cs_status'); if (st) st.textContent = '同步当前聊天中…';
-            try { await pushCurrentChat(); if (st) st.textContent = '完成'; }
+            try { const ok = await pushCurrentChat(); if (st) st.textContent = ok === false ? (toastr.last?.() || '本次同步已停止，重新打开目标聊天后再试。') : '完成'; }
             catch (e) { toastr.error('同步失败：' + e.message); if (st) st.textContent = '同步失败'; }
             finally { hideBusy(); } // 0.12.64: 取消/跳过/成功都必须清浮层, 否则"上传中请稍后"残留
+            } finally { button.disabled = false; }
         });
         $('cs_pull_chat')?.addEventListener('click', async () => {
             showBusy(0, 0, '导入当前聊天…');
-            const st = $('cs_status'); if (st) st.textContent = '拉取当前聊天中…';
-            try { await pullCurrentChat(); if (st) st.textContent = '完成'; }
-            catch (e) { toastr.error('拉取失败：' + e.message); if (st) st.textContent = '拉取失败'; }
+            const st = $('cs_status'); if (st) st.textContent = '正在下载当前聊天…';
+            try { const ok = await pullCurrentChat(); if (st) st.textContent = ok === false ? (toastr.last?.() || '本次同步已停止，重新打开目标聊天后再试。') : '完成'; }
+            catch (e) { toastr.error('拉取失败：' + e.message); if (st) st.textContent = '下载失败'; }
             finally { hideBusy(); }
         });
         $('cs_push_char')?.addEventListener('click', async () => {
             showBusy(0, 0, '上传角色全部聊天…');
             const st = $('cs_status'); if (st) st.textContent = '同步中…';
-            try { await pushCurrentCharacter(); if (st) st.textContent = '完成'; }
+            try { const ok = await pushCurrentCharacter(); if (st) st.textContent = ok === false ? (toastr.last?.() || '本次同步已停止，重新打开目标聊天后再试。') : '完成'; }
             catch (e) { toastr.error('同步失败：' + e.message); if (st) st.textContent = '同步失败'; }
             finally { hideBusy(); }
         });
         $('cs_pull_char')?.addEventListener('click', async () => {
             showBusy(0, 0, '导入角色全部聊天…');
             const st = $('cs_status'); if (st) st.textContent = '拉取中…';
-            try { await pullCurrentCharacter(); if (st) st.textContent = '完成'; }
-            catch (e) { toastr.error('拉取失败：' + e.message); if (st) st.textContent = '拉取失败'; }
+            try { await pullCurrentCharacter(); if (st) st.textContent = toastr.last?.() || '本次没有导入新的聊天'; }
+            catch (e) { toastr.error('拉取失败：' + e.message); if (st) st.textContent = '下载失败'; }
             finally { hideBusy(); }
         });
         $('cs_push_all')?.addEventListener('click', async () => {
@@ -1827,6 +1844,7 @@ export function createPanelUi(deps) {
                 // ② 分块下载拼装
                 const parts = [];
                 for (let i = 0; i < (meta.chunks || 0); i++) {
+                    showBusy(i+1,meta.chunks,'下载整包备份',undefined,{step:'正在下载备份分块'});
                     setStat(`正在下载全量归档：第 ${i + 1}/${meta.chunks} 块…`);
                     const pc = await csReadBigText(`${dir}/part-${String(i).padStart(4, '0')}`);   // 0.13.28：大文件专线（CF 档 = ?raw=1；git 档逐字还是 getText）
                     if (!pc) { throw new Error(`归档分块 part-${i} 缺失(上传不完整?)`); }
@@ -1835,6 +1853,7 @@ export function createPanelUi(deps) {
                     for (let j = 0; j < bin.length; j++) u8[j] = bin.charCodeAt(j);
                     parts.push(u8);
                 }
+                hideBusy();
                 let totalLen = 0; parts.forEach((u) => totalLen += u.length);
                 // ③ 按清单里的格式投喂：format:'zip'（ST 官方导出）⇒ zip 名 + application/zip；老清单（tar.gz/没写 format）⇒ 逐字照旧
                 const feed = csArchiveFeedMeta(meta);
@@ -1892,7 +1911,7 @@ export function createPanelUi(deps) {
             } catch (e) {
                 setStat('');
                 toastr.error('TT 下载并导入失败：' + ((e && e.message) || e));
-            } finally { __csReleaseBusy(__lockTok); }
+            } finally { hideBusy(); __csReleaseBusy(__lockTok); }
         });
         // 0.13.27：作者拍板删掉「⬇ 从云端恢复设置」按钮（与它的绑定）；★底层函数 restoreConfigFromCloud 保留
         //   （仍挂在调试出口、被 run-cf-core 的 Y 阶段直驱调用）⇒ 别删、别给别处加调用。
@@ -2298,7 +2317,7 @@ export function createPanelUi(deps) {
             const list = $('cs_cfg_list'); const tgt = $('cs_cfg_target'); const st2 = $('cs_cfg2_status');
             if (!list) return;
             // 切分项时提示"正在切换至XX分页"(渲染完成后被列表内容覆盖)
-            const TAB_NAMES = { conn: '预设', theme: '主题', regex: '全局正则', user: 'User人设', ext: '拓展插件', thp: '酒馆助手', api: 'Api配置' };
+            const TAB_NAMES = { conn: '预设', theme: '主题', regex: '全局正则', user: '我的人设', ext: '拓展插件', thp: '酒馆助手', api: 'API 连接' };
             // 0.13.23：切分页/刷新时在这行上打"已等 N 秒"（作者报"只显示一句静态文字，像卡死"）
             if (st2) { st2.textContent = '正在切换至「' + (TAB_NAMES[window.__cfgTab] || window.__cfgTab) + '」分页… v' + PLUGIN_VERSION; st2.style.color = ''; }
             const __csTabSwitchedAt = Date.now();
@@ -2668,7 +2687,7 @@ export function createPanelUi(deps) {
             try {
                 const arr = (settings.connSlots = Array.isArray(settings.connSlots) ? settings.connSlots : []);
                 if (!arr[idx]) return;
-                const ok = await csConfirm('删除槽位', `删除连接槽位 <b>${escapeHtml(arr[idx].repo)}</b>?（不影响当前已保存配置）`);
+                const ok = await csConfirm('删除连接记录', `只从列表移除 <b>${escapeHtml(arr[idx].repo)}</b>，不会删除云端文件，也不影响当前连接。`);
                 if (!ok) return;
                 arr.splice(idx, 1);
                 saveSettingsDebounced();
@@ -2892,7 +2911,7 @@ export function createPanelUi(deps) {
                 try { if (typeof saveSettings === 'function') saveSettings().catch(() => { }); } catch { }
             }
             if (e.target && e.target.id === 'cs_gh_batch_commit') {
-                settings.ghBatchCommit = !!e.target.checked;
+                settings.ghBatchCommit = e.target.value === 'auto' ? 'auto' : e.target.value === 'on';
                 csClearCaches();
                 saveSettingsDebounced();
                 try { if (typeof saveSettings === 'function') saveSettings().catch(() => { }); } catch { }
@@ -3073,13 +3092,13 @@ export function createPanelUi(deps) {
                 dragging = false; dragMoved = false;
             });
         }
-        // 应用: 分项列表(预设/主题/正则共用) + User人设列表
+        // 应用: 分项列表(预设/主题/正则共用) + 我的人设列表
         __bindCfgDragSelect(document.getElementById('cs_cfg_list'), 'cs_cfg_sel');
 
         $('cs_cfg_user_br')?.addEventListener('click', async () => { const st2 = $('cs_cfg2_status'); if (st2) st2.textContent = '备份中…'; const r = await backupUserToCloud(); if (st2) st2.textContent = r ? '' : '备份失败'; });
         $('cs_cfg_user_rr')?.addEventListener('click', async () => {
             const st2 = $('cs_cfg2_status');
-            const ok = await csConfirm('⚠ 恢复 User', '确定用云端 User 备份覆盖当前用户资料吗？');
+            const ok = await csConfirm('恢复用户资料', '云端备份将覆盖本机当前的用户资料。要保留现有资料，请先另存一份。');
             if (!ok) return;
             if (st2) st2.textContent = '恢复中…'; const r = await restoreUserFromCloud(); if (st2) st2.textContent = r ? '恢复完成(刷新生效)' : '恢复失败';
         });

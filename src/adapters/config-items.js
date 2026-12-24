@@ -6,11 +6,11 @@
 //   - P1: User 人设上传/备份/下载读取云端 .meta.json 不再吞掉网络错误（防止弱网把人设名/描述覆盖成空）；
 //   - P1: 酒馆助手脚本上传/删云端不再把网络异常吞成 404。
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.2';
-import { gitBlobSha, jsonStableString, safeName as __safeName } from '../shared/codec.js?b=0.15.2';
-import { PLUGIN_VERSION, CONFIG_KEEP_KEYS } from '../shared/state.js?b=0.15.2';
-import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.2';
-import { humanBytes } from './cleaner.js?b=0.15.2';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.3';
+import { gitBlobSha, jsonStableString, safeName as __safeName } from '../shared/codec.js?b=0.15.3';
+import { PLUGIN_VERSION, CONFIG_KEEP_KEYS } from '../shared/state.js?b=0.15.3';
+import { runBoundedGitHubBatchUpload } from '../transport/github-batch.js?b=0.15.3';
+import { humanBytes } from './cleaner.js?b=0.15.3';
 
 export const CONN_PRESET_GROUPS = [
     { key: 'openai_settings', apiId: 'openai', label: '预设', cloudDir: 'config-sync/connections/openai' },

@@ -1,15 +1,15 @@
 // 聊天记录清理器适配器（零 DOM 依赖：列表聚合 + 预览提取 + 双向归属预检/CAS墓碑/精确续删）
 // 完整保留关口① 15 轮独立审计验证的全部删除安全与宿主落盘回读核验机制。
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.2';
-import { EXTENSION_NAME as extensionName } from '../shared/state.js?b=0.15.2';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.3';
+import { EXTENSION_NAME as extensionName } from '../shared/state.js?b=0.15.3';
 import {
     classifyChatCloudFile,
     chatFileBelongsToStem,
     parseCloudChatManifest,
     parseDeletingChatManifest,
-} from '../core/chat-storage.js?b=0.15.2';
-import { parseJsonlMessages } from '../core/chat-merge.js?b=0.15.2';
+} from '../core/chat-storage.js?b=0.15.3';
+import { parseJsonlMessages } from '../core/chat-merge.js?b=0.15.3';
 
 function escapeHtmlBasic(s) {
     return String(s == null ? '' : s)

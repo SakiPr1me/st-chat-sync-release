@@ -1,10 +1,11 @@
 // UI 弹窗、忙碌进度条、上传冲突抉择与「一键复制脱敏诊断报告」模块
 // 严禁包含聊天正文、角色私密内容、令牌/密钥/CF 访问码；所有输出均经 redactSecrets 双重脱敏。
 
-import { redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.2';
-import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.2';
-import { classifyChatDiff, parseJsonlMessages } from '../core/chat-merge.js?b=0.15.2';
-import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.2';
+import {
+    redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.3';
+import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.3';
+import { classifyChatDiff, parseJsonlMessages, localChatDigest } from '../core/chat-merge.js?b=0.15.3';
+import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.3';
 
 export const CONFLICT_OVERWRITE = 3001;
 export const CONFLICT_SAVE_ELSEWHERE = 3002;
@@ -70,15 +71,268 @@ export function createDialogsUi(deps) {
         return cleaned + '中';
     }
 
+    let single = null, stage = '', resultTimer = 0, parts;
+    let lastNotice = '', batchNotes = [], batchResult = false, batchWarning = false;
+    const recentNotes = [];
+    function rememberNote(text) {
+        if (text && recentNotes[0] !== text) recentNotes.unshift(text);
+        recentNotes.length = Math.min(10,recentNotes.length);
+    }
+    function viewSyncNotes() {
+        if (__csBatch || single) return;
+        notices('info',recentNotes.join('\n\n') || '本次打开页面后还没有同步提醒。','最近同步提醒',{timeOut:60000});
+    }
+    function cleanNote(value) {
+        return redactSecrets(String(value || ''), [settings?.token, settings?.cfKey])
+            .replace(/<br\s*\/?>/gi,'\n').replace(/<\/?(?:b|strong|small)>/gi,'')
+            .replace(/^[✅⚠❌ℹ️\s]+/u,'').replace(/拉取/g,'下载').replaceAll('双端','本机和云端')
+            .replaceAll('云端分叉','云端的另一版聊天').replaceAll('空读保护，','')
+            .replaceAll('已按旧清单逐条核实','已根据上次的列表逐条检查').replaceAll('落盘失败','保存失败')
+            .replace(/<\/?[a-z][^>]*>/gi,'')
+            .replace(/Failed to fetch|NetworkError|ERR_INTERNET_DISCONNECTED|fetch failed|Load failed/gi,'网络连接失败')
+            .replaceAll('目录未核全','仍有文件未确认').trim();
+    }
+
+    function messageView(level, raw, heading) {
+        let title = heading || ({error:'操作未完成',warning:'需要你留意',success:'操作完成',info:'云同步提示'})[level];
+        let body = raw, tip = '';
+        if (level === 'error' || level === 'warning') {
+            if (/无法确认.*保存|BATCH_REF_AMBIGUOUS|未收到.*确认|是否已生效/.test(raw)) {
+                title = '还不能确认是否保存成功';
+                tip = '先恢复网络并核对云端内容，确认缺少哪些文件后再上传。';
+            } else if (/Failed to fetch|NetworkError|ERR_INTERNET|网络连接失败|fetch failed|Load failed/i.test(raw)) {
+                title = '连接中断';
+                body = '没有收到完整回复，暂时无法确认这次操作的结果。';
+                tip = '检查网络和服务地址，重新连接后先核对文件。';
+            } else if (/\b401\b|Bad credentials/i.test(raw)) {
+                title = '连接验证失败';
+                tip = '打开「连接配置」，检查访问令牌或访问码，再点「连接」。';
+            } else if (/\b429\b|rate limit exceeded/i.test(raw)) {
+                title = '云端请求过于频繁';
+                tip = '请等一会儿再试，不必连续点击。';
+            } else if (/另一台设备|其他设备|另一端修改/.test(raw)) {
+                tip = '先对比两边的内容。拿不准时，保留两份再决定。';
+            }
+        } else if (/^已同步当前聊天/.test(raw)) {
+            title = '聊天上传完成';
+            body = '当前聊天已保存到云端。';
+        } else if (/^当前聊天.*已是最新/.test(raw)) {
+            title = '聊天已是最新';
+            body = '本机和云端内容一致，无需重复同步。';
+        } else if (/仍待同步/.test(raw)) {
+            title = '还有新消息待上传';
+            body = '上传期间聊天有变化。稍后请确认最新消息已同步。';
+        } else if (/^已从云端补回当前聊天/.test(raw)) title = '聊天已更新';
+        return { title, body, tip };
+    }
+
+    function notices(level, msg, title, options) {
+        try {
+            const raw = cleanNote(msg);
+            if (single && level === 'warning' && /^已有同步在进行中/.test(raw)) { lastNotice = '正在同步，请稍候。'; return; }
+            if (!raw) return;
+            const {title:head,body,tip} = messageView(level,raw,cleanNote(title));
+            lastNotice = body === raw ? body : head+' · '+body;
+            const caution = level === 'warning' || level === 'error';
+            if (caution) rememberNote([head,raw,tip].filter(Boolean).join(' · '));
+            if (__csBatch) {
+                if (caution || level === 'info') {
+                    if (caution) batchWarning = true;
+                    if (!batchNotes.includes(raw)) batchNotes.push(raw);
+                    if (parts) { parts.foot.hidden = false; parts.foot.textContent = body; }
+                }
+                return;
+            }
+            if (single?.mini && !caution && (level==='success' || /已是最新/.test(raw))) return;
+            if (resultTimer) hideBusy({reset:true});
+            if (!__csBusyEl) __csBusyEl = mountCard();
+            const owner = __csBusyEl;
+            clearInterval(window.__csBusyTick);
+            window.__csBusyTick = null;
+            window.__csBusyText = '';
+            __csProgClear();
+            single = null;
+            stage = '';
+            batchResult = false;
+            const box = parts[''];
+            box.querySelector('.cs8close')?.remove();
+            box.classList.remove('mini','warn');
+            box.classList.add('notice',level);
+            parts.icon.className = 'fa-solid fa-'+({success:'check',error:'circle-xmark',warning:'circle-exclamation',info:'circle-info'})[level];
+            parts.title.textContent = head;
+            parts.time.hidden = parts.track.hidden = parts.item.hidden = true;
+            parts.phase.hidden = false;
+            parts.phase.setAttribute('role',caution ? 'alert' : 'status');
+            parts.phase.textContent = body;
+            parts.foot.hidden = !tip;
+            parts.foot.textContent = tip;
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'cs8close';
+            close.setAttribute('aria-label','关闭同步通知');
+            close.textContent = '×';
+            const dismiss = () => { if (__csBusyEl === owner) hideBusy({reset:true}); };
+            close.onclick = dismiss;
+            parts.title.parentElement.append(close);
+            const duration = Number(options?.timeOut) || (caution ? 12000 : 3600);
+            const schedule = () => { if (__csBusyEl !== owner) return; clearTimeout(resultTimer); resultTimer = setTimeout(dismiss,duration); };
+            schedule();
+            box.onfocusin = () => clearTimeout(resultTimer);
+            box.onfocusout = schedule;
+            box.onpointerenter = () => clearTimeout(resultTimer);
+            box.onpointerleave = schedule;
+        } catch { /* A notification must never change the outcome of a transfer. */ }
+    }
+
+    function summaryNotice(msg, fail, style) {
+        if (!batchResult || !resultTimer) return notices(fail ? 'warning' : style==='success' ? 'success':'info',msg);
+        batchResult = false;
+        if (!parts) return;
+        const details = parts[''].querySelector('details') || document.createElement('details');
+        if (!details.isConnected) {
+            details.className = 'cs7detail';
+            const summary = document.createElement('summary');
+            summary.textContent = '查看同步明细';
+            details.append(summary);
+            parts[''].append(details);
+        }
+        const content = document.createElement('div');
+        const message = cleanNote(msg);
+        const names = details.querySelector('div')?.textContent.split('\n').filter(Boolean) || [];
+        content.textContent = [message, ...names, ...batchNotes].join('\n');
+        if (names.length && recentNotes[0] === cleanNote(names.join('\n'))) recentNotes.shift();
+        rememberNote(cleanNote(content.textContent));
+        details.replaceChildren(details.querySelector('summary'),content);
+        details.querySelector('summary').textContent = '查看同步明细';
+        batchNotes = [];
+    }
+
+    function decisionBody(html, danger) {
+        return '<div class="cs8decision" style="text-align:left;line-height:1.7;overflow-wrap:anywhere;padding:14px 16px;border-radius:12px;background:#8198aa16;border-left:3px solid '+(danger?'#df9456':'#42b5a3')+'">'+html+'</div>';
+    }
+
+
+    function mountCard() {
+        const host = document.createElement('div');
+        host.id = 'cs_busy_bar';
+        host.style.cssText = 'position:fixed;z-index:99999;top:calc(14px + env(safe-area-inset-top,0px));right:12px;width:min(344px,calc(100vw - 24px));pointer-events:none;text-align:left;';
+        host.innerHTML = `<style>
+#cs_busy_bar .cs7 {--ink:#f5f8ff;--dim:#bcc9dd;--accent:#7cdbca;--bg:rgba(20,30,46,.96);box-sizing:border-box;padding:15px 17px;border:1px solid #91aaca40;border-radius:18px;background:linear-gradient(115deg,#54dec611,transparent 66%),var(--bg);color:var(--ink);box-shadow:0 10px 36px #07122532,0 2px 6px #00162724;backdrop-filter:blur(18px);font:500 13px/1.55 system-ui,sans-serif;text-shadow:none;letter-spacing:normal;font-variant-numeric:tabular-nums}
+#cs_busy_bar .light {--ink:#122c40;--dim:#465f76;--accent:#067567;--bg:rgba(251,254,255,.97)}
+#cs_busy_bar .warn {--accent:#ffca77}
+#cs_busy_bar .light.warn {--accent:#924500}
+#cs_busy_bar .cs7 [hidden]{display:none!important}
+#cs_busy_bar .cs7row{display:flex;align-items:center;gap:10px}
+#cs_busy_bar .cs7icon{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:11px;color:var(--accent);background:color-mix(in srgb,currentColor 14%,transparent);font-size:15px}
+#cs_busy_bar .cs7title,#cs_busy_bar .cs7item{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#cs_busy_bar .cs7title{flex:1;font-size:15px;font-weight:700}
+#cs_busy_bar .cs7time{font-size:12px;color:var(--dim)}
+#cs_busy_bar .cs7phase{color:var(--accent);font-weight:650;margin-top:10px;overflow-wrap:anywhere}
+#cs_busy_bar .cs7item,#cs_busy_bar .cs7foot{font-size:12px;color:var(--dim);margin-top:5px}
+#cs_busy_bar .cs7track{background:#91aaca36;height:5px;border-radius:6px;overflow:hidden;margin-top:11px}
+#cs_busy_bar .cs7fill{height:100%;border-radius:6px;background:var(--accent);transition:width .25s ease}
+#cs_busy_bar .wait .cs7fill{width:36%;animation:cs7pulse 1.5s ease-in-out infinite alternate}
+@keyframes cs7pulse{to{transform:translateX(178%)}}
+@media(prefers-reduced-motion:reduce){#cs_busy_bar .cs7fill{animation:none!important;transition:none!important}}
+#cs_busy_bar .mini{padding:8px 12px;border-radius:14px}
+#cs_busy_bar .notice{pointer-events:auto;overflow:auto;max-height:min(340px,60vh);overscroll-behavior:contain}
+#cs_busy_bar .notice.error{--accent:#ffa99d}
+#cs_busy_bar .notice.warning{--accent:#ffca77}
+#cs_busy_bar .notice.info{--accent:#91caff}
+#cs_busy_bar .notice.success{--accent:#74dfae}
+#cs_busy_bar .light.error{--accent:#ad2f23}
+#cs_busy_bar .light.warning{--accent:#874506}
+#cs_busy_bar .light.info{--accent:#155d94}
+#cs_busy_bar .light.success{--accent:#006949}
+#cs_busy_bar .notice .cs7title{color:var(--accent);white-space:normal;overflow-wrap:anywhere}
+#cs_busy_bar .notice .cs7phase{white-space:pre-line;color:var(--ink);font-weight:500;line-height:1.65}
+#cs_busy_bar .cs8close{display:grid;place-items:center;flex:none;cursor:pointer;margin:0 -6px 0 0;padding:0;width:44px;height:44px;color:var(--dim);font:20px/1 system-ui;background:none;border:0;border-radius:9px}
+#cs_busy_bar .cs8close:hover{background:#8499b52e}
+#cs_busy_bar .mini .cs7title{font-size:13px}
+@media(max-width:740px){#cs_busy_bar{top:calc(100vh - 78px)!important;top:calc(100dvh - 78px - env(safe-area-inset-bottom,0px))!important;transform:translateY(-100%)}}
+@media(max-width:740px){#cs_busy_bar{right:auto!important;left:50%;transform:translate(-50%,-100%)}}
+@media(max-height:460px){#cs_busy_bar{top:calc(54px + env(safe-area-inset-top,0px))!important;transform:none}#cs_busy_bar>div{max-height:calc(100dvh - 78px);overflow:auto}}
+@media(max-height:460px) and (max-width:740px){#cs_busy_bar{transform:translateX(-50%)}}
+#cs_busy_bar .cs7detail{pointer-events:auto;margin:8px 0 0;padding:0;border:0;background:none;color:var(--dim);font:inherit}
+#cs_busy_bar .cs7detail summary{color:var(--accent);cursor:pointer;padding:5px 0}
+#cs_busy_bar .cs7detail div{white-space:pre-line;overflow-wrap:anywhere;max-height:18vh;overflow:auto}
+</style><div class="cs7"><div class="cs7row"><div class="cs7icon" aria-hidden="true"><i></i></div><div class="cs7title"></div><div class="cs7time"></div></div><div class="cs7phase" role="status"></div><div class="cs7track" role="progressbar" aria-label="处理进度"><div class="cs7fill"></div></div><div class="cs7item"></div><div class="cs7foot"></div></div>`;
+        const find = key => host.querySelector('.cs7' + key);
+        parts = Object.fromEntries(['','title','time','phase','track','fill','item','foot'].map(k => [k,find(k)]));
+        parts.icon = host.querySelector('i');
+        const [r,g,b] = getComputedStyle(document.body).color.match(/\d+/g) || [];
+        parts[''].classList.toggle('light', .299*r+.587*g+.114*b < 140);
+        // Keep interaction with this card from closing an open host drawer.
+        for (const type of ['touchstart','mousedown']) host.addEventListener(type, event => event.stopPropagation(), {passive:true});
+        document.body.appendChild(host);
+
+        return host;
+    }
+
+    function paintCard(b, result = null) {
+        if (!__csBusyEl || !parts || (!b && !single)) return;
+        const m = b || single, mini = !!m.mini && !result;
+        const label = m.title.replace(/^📤 |^📥 /,'').replace(/^正在/,'').replace(/…+$/,'').replace(/^拉取/,'下载');
+        const down = /^(下载|导入|恢复)/.test(label);
+        const seconds = Math.max(0,Math.floor((Date.now()-m.startedAt)/1000));
+        const elapsed = Math.floor(seconds/60)+'分'+String(seconds%60).padStart(2,'0')+'秒';
+        const finished = b ? Math.min(b.total,b.done+b.fail+b.skipped) : 0;
+        const measured = b && b.total > 0 && finished < b.total;
+        const progress = measured ? Math.floor(100*finished/b.total) : null;
+        const issue = result && (result.fail || result.extra || result.skipped || batchWarning);
+        const verb = down ? '下载' : '上传';
+        const icon = result ? (issue ? 'circle-exclamation' : 'check') : down ? 'cloud-arrow-down' : /^删除/.test(label) ? 'trash-can' : /^(检查|获取|读取|核对)/.test(label) ? 'magnifying-glass' : 'cloud-arrow-up';
+        parts.icon.className = 'fa-solid fa-'+icon;
+        const text = (key, value) => {
+            const node = parts[key];
+            if (node.textContent !== value) node.textContent = value;
+            node.hidden = !value;
+        };
+        parts[''].classList.toggle('mini',mini);
+        parts[''].classList.toggle('warn',!!issue);
+        const step = stage || (b ? b.subAction : m.step);
+        if (result?.names?.length) {
+            const details = document.createElement('details');
+            details.className = 'cs7detail';
+            const summary = document.createElement('summary');
+            summary.textContent = '查看未完成项目';
+            const list = document.createElement('div');
+            list.textContent = redactSecrets(result.names.join('\n'), [settings?.token, settings?.cfKey]);
+            details.append(summary,list);
+            parts[''].append(details);
+        }
+        text('title',result ? (issue ? (batchWarning && !result.fail && !result.extra && !result.skipped ? '同步结束，请查看提醒' : '有项目未同步') : '角色'+verb+'完成') : mini ? (stage || '自动同步聊天中') : label);
+        text('time',seconds < 60 ? seconds+' 秒' : elapsed);
+        const sub = b && b.subTotal ? ' · '+b.subPage+' / '+b.subTotal : '';
+        text('phase',mini ? '' : result ? '成功 '+result.ok+'　未成功 '+result.fail+'　跳过 '+result.skipped :
+            step ? step + (stage ? '' : sub) : b ? (finished===b.total ? '正在汇总结果' : b.current ? '正在处理角色资料' : '正在检查云端文件') : '正在处理，请稍候');
+        parts.track.hidden = !!result || mini;
+        parts.track.classList.toggle('wait',!measured);
+        parts.fill.style.width = measured ? progress+'%' : '';
+        if (measured) parts.track.setAttribute('aria-valuenow',progress);
+        else parts.track.removeAttribute('aria-valuenow');
+        const name = String(m.itemName || '').replace(/\.jsonl$/i,'');
+        text('item',mini || result ? '' : name ? (/^正在/.test(name) ? name : '当前 · '+name) : '');
+        text('foot',mini ? '' : result ? result.detail || (issue ? '展开下方明细，核对未完成的项目。' : '共处理 '+b.total+' 个角色') :
+            b ? '已处理 '+finished+' / '+b.total+(measured ? '　'+progress+'%' : '')+(b.skipped ? '　跳过 '+b.skipped : '')+(b.fail ? '　异常 '+b.fail : '') :
+            m.total ? '当前进度 '+m.current+' / '+m.total : stage ? '请保持页面打开' : '');
+    }
+
+    function bindCommitProgress() {
+        const owner = __csBusyEl;
+        if (!owner || resultTimer) return;
+        const identity = __csBatch || single;
+        return value => {
+            if (owner !== __csBusyEl || identity !== (__csBatch || single) || resultTimer) return;
+            stage = value;
+            paintCard(__csBatch);
+        };
+    }
+
+
     function __ensureBusyBarEl(resetStart = false) {
         if (!__csBusyEl && typeof document !== 'undefined' && document.body) {
-            __csBusyEl = document.createElement('div');
-            __csBusyEl.id = 'cs_busy_bar';
-            __csBusyEl.style.cssText = 'position:fixed;top:14px;right:14px;z-index:99999;max-width:340px;min-width:220px;'
-                + 'background:rgba(20,20,24,.88);color:#eee;padding:9px 14px;font-weight:600;font-size:13px;line-height:1.45;'
-                + 'text-align:left;border-radius:10px;border:1px solid rgba(255,255,255,.16);'
-                + 'box-shadow:0 4px 16px rgba(0,0,0,.5);pointer-events:none;';
-            document.body.appendChild(__csBusyEl);
+            __csBusyEl = mountCard();
             resetStart = true;
         }
         try {
@@ -118,37 +372,9 @@ export function createDialogsUi(deps) {
     function __renderBatchBar() {
         if (!__csBatch || !__csBusyEl) return;
         const b = __csBatch;
-        const secs = Math.max(0, Math.floor((Date.now() - (b.startedAt || Date.now())) / 1000));
-        const pct = b.total > 0 ? Math.min(100, Math.max(0, Math.round((b.current / b.total) * 100))) : 0;
-        const headTxt = `🔄 ${b.title} · ${b.current} / ${b.total}`;
-        const curTxt = `当前：${b.itemName || '准备中'}`;
-        const subTxt = b.subAction
-            ? `步骤：${b.subAction}${b.subTotal > 0 ? `（${b.subPage}/${b.subTotal}）` : ''}`
-            : '';
-        const statTxt = `已用时 ${secs} 秒 · 完成 ${b.done}${b.skipped ? ` · 跳过 ${b.skipped}` : ''}${b.fail ? ` · 异常 ${b.fail}` : ''}`;
-
-        try {
-            __csBusyEl.textContent = '';
-            const mkLine = (txt, css) => {
-                const d = document.createElement('div');
-                d.textContent = txt;
-                if (css) d.style.cssText = css;
-                return d;
-            };
-            __csBusyEl.appendChild(mkLine(headTxt, 'font-weight:700;margin-bottom:4px;'));
-            const track = document.createElement('div');
-            track.style.cssText = 'height:4px;background:rgba(255,255,255,.15);border-radius:2px;overflow:hidden;margin-bottom:5px;';
-            const fill = document.createElement('div');
-            fill.style.cssText = `height:100%;width:${pct}%;background:#60a5fa;transition:width .15s ease;`;
-            track.appendChild(fill);
-            __csBusyEl.appendChild(track);
-            __csBusyEl.appendChild(mkLine(curTxt, 'font-size:12px;font-weight:500;opacity:.92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'));
-            if (subTxt) {
-                __csBusyEl.appendChild(mkLine(subTxt, 'font-size:11.5px;font-weight:400;opacity:.78;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'));
-            }
-            __csBusyEl.appendChild(mkLine(statTxt, 'font-size:11px;font-weight:400;opacity:.68;margin-top:3px;'));
-        } catch { }
-
+        const headTxt = '🔄 '+b.title+' · '+b.current+' / '+b.total;
+        const curTxt = '当前：'+(b.itemName || '准备中');
+        try { paintCard(b); } catch { }
         try {
             const s2 = document.getElementById('cs_cfg2_status');
             if (s2 && (String(s2.textContent || '').startsWith('🔄 ') || !s2.textContent)) {
@@ -167,7 +393,7 @@ export function createDialogsUi(deps) {
         if (!base) return;
         const secs = Math.max(0, (Date.now() - (window.__csBusyT0 || Date.now())) / 1000);
         const txt = base + ' · 已 ' + Math.floor(secs) + ' 秒';
-        try { if (__csBusyEl) __csBusyEl.textContent = txt; } catch { }
+        try { if (__csBusyEl) paintCard(null); } catch { }
         try {
             const s2 = document.getElementById('cs_cfg2_status');
             if (s2 && String(s2.textContent || '').startsWith('🔄 ')) {
@@ -178,6 +404,11 @@ export function createDialogsUi(deps) {
     }
 
     function beginBatchProgress(title, total) {
+        hideBusy({reset:true});
+        batchNotes = []; batchWarning = false;
+        lastNotice = "";
+        stage = '';
+        single = null;
         const id = ++__csBatchSeq;
         __csBatch = {
             id,
@@ -223,10 +454,42 @@ export function createDialogsUi(deps) {
         __renderBatchBar();
     }
 
-    function endBatchProgress(token) {
+    function endBatchProgress(token, result) {
         if (!__csBatch || !token || token.id !== __csBatch.id) return;
+        const old = __csBatch;
         __csBatch = null;
-        if (__csBusyEl) { __csBusyEl.remove(); __csBusyEl = null; }
+        stage = '';
+        if (__csBusyEl && result) {
+            batchResult = true;
+            try { paintCard(old,result); } catch { }
+            const box = parts[''];
+            box.style.pointerEvents = 'auto';
+            const close = document.createElement('button');
+            close.className='cs8close';
+            close.type='button';
+            close.setAttribute('aria-label','关闭同步结果');
+            close.textContent='×';
+            const dismiss = () => { if (owner === __csBusyEl) hideBusy({reset:true}); };
+            close.onclick = dismiss;
+            parts.title.parentElement.append(close);
+            if (result.names?.length) rememberNote(cleanNote(result.names.join('\n')));
+            const owner = __csBusyEl;
+            const schedule = () => {
+                if (__csBusyEl !== owner) return;
+                clearTimeout(resultTimer);
+                resultTimer = -1;
+                if (result.fail || result.extra || result.skipped || batchWarning || box.matches(':hover,:focus-within') || box.querySelector('details[open]')) return;
+                resultTimer = setTimeout(dismiss,4800);
+            };
+            box.onpointerenter = box.onfocusin = () => clearTimeout(resultTimer);
+            box.onpointerleave = box.onfocusout = schedule;
+            box.ontoggle = schedule;
+            box.addEventListener('toggle',schedule,true);
+            schedule();
+        } else if (__csBusyEl) {
+            __csBusyEl.remove(); __csBusyEl = null; parts = null;
+            if (batchNotes.length) notices('warning',batchNotes.join('\n'),'同步已中断');
+        }
         __csProgClear();
         try {
             if (window.__csBusyTick) { clearInterval(window.__csBusyTick); window.__csBusyTick = null; }
@@ -238,7 +501,9 @@ export function createDialogsUi(deps) {
         } catch { }
     }
 
-    function showBusy(page, total, msg, progName) {
+    function showBusy(page, total, msg, progName, opts = {}) {
+        if (resultTimer) hideBusy({reset:true});
+        if (!__csBatch && !single) lastNotice = "";
         const phrase = __cleanBusyLabel(msg);
         if (__csBatch) {
             __csBatch.subAction = phrase;
@@ -249,6 +514,12 @@ export function createDialogsUi(deps) {
             return;
         }
         __ensureBusyBarEl(false);
+        const label = String(msg || '同步').replace(/…+$/,'').replace(/^📤 |^📥 /,'');
+        single = {
+            startedAt: window.__csBusyT0 || Date.now(),
+            title: opts.title || (progName && label.includes(progName) ? label.replace(progName,'').trim() : label),
+            current: page, total, itemName: progName || '', step: opts.step || (/删除/.test(label) ? '正在删除选中的内容' : /恢复|导入/.test(label) ? '正在读取并导入本机' : /备份|上传/.test(label) ? '正在准备并上传文件' : /下载|拉取/.test(label) ? '正在从云端读取文件' : '请保持页面打开'), mini: !!opts.mini
+        };
         window.__csBusyText = (total && total > 0)
             ? `🔄 ${phrase}（${page}/${total}），请稍候…`
             : `🔄 ${phrase}，请稍候…`;
@@ -256,7 +527,9 @@ export function createDialogsUi(deps) {
         __csBusyTickPaint();
     }
 
-    function hideBusy() {
+    function hideBusy(opts) {
+        if (resultTimer && !opts?.reset) return;
+        batchResult = false;
         if (__csBatch) {
             __csBatch.subAction = '';
             __csBatch.subPage = 0;
@@ -264,6 +537,11 @@ export function createDialogsUi(deps) {
             __renderBatchBar();
             return;
         }
+        clearTimeout(resultTimer);
+        resultTimer = 0;
+        single = null;
+        parts = null;
+        stage = '';
         if (__csBusyEl) { __csBusyEl.remove(); __csBusyEl = null; }
         __csProgClear();
         try {
@@ -287,7 +565,7 @@ export function createDialogsUi(deps) {
         const P = __csPopup();
         if (P && P.show && typeof P.show.confirm === 'function') {
             try {
-                return await P.show.confirm(title, html, { defaultResult, okButton: false, cancelButton: false, customButtons: buttons });
+                return await P.show.confirm(title, decisionBody(html,false), { defaultResult, okButton: false, cancelButton: false, customButtons: buttons });
             } catch (e) {
                 console.warn('[chat-sync] 弹窗异常，按默认项继续', e);
                 return defaultResult;
@@ -306,7 +584,9 @@ export function createDialogsUi(deps) {
         const P = __csPopup();
         try {
             if (P && typeof P.show?.confirm === 'function') {
-                const v = await P.show.confirm(title, html, { defaultResult: 1 });
+                const danger = /删除|卸载|覆盖|恢复|导入/.test(title);
+                const action = /覆盖/.test(title) ? '确认覆盖' : /删除/.test(title) ? '确认删除' : /卸载/.test(title) ? '确认卸载' : /恢复/.test(title) ? '确认恢复' : /导入/.test(title) ? '确认导入' : '继续';
+                const v = await P.show.confirm(title, decisionBody(html,danger), { defaultResult: danger ? 0 : 1, okButton:action, cancelButton:'取消' });
                 return v === 1;
             }
             if (P && typeof P.confirm === 'function') {
@@ -359,24 +639,24 @@ export function createDialogsUi(deps) {
                 : (isDiverged
                     ? (sameLen
                         ? `本地和云端的最后 ${diff.localTail.length} 层内容不一样（很可能是同一层被修改成了不同内容）`
-                        : `本地和云端产生分叉（公共 ${diff.common} 层之后，本地多 ${diff.localTail.length} 层，云端多 ${diff.cloudTail.length} 层）`)
+                        : `本机和云端从第 ${diff.common+1} 楼开始不同（本机多 ${diff.localTail.length} 层，云端多 ${diff.cloudTail.length} 层）`)
                     : `本地比云端多 ${diff.localTail.length} 层新内容`);
-            const baseMsg = `聊天「${escapeHtml(fileName)}」：${desc}。<br>你想怎么处理它？`;
+            const baseMsg = `聊天「${escapeHtml(fileName.replace(/\.jsonl$/i,''))}」：${desc}。<br>你想怎么处理它？`;
             const __greetNote = diff.greetConflict
-                ? '<br><small>（开场白不是同一版：两台设备各选过一版，而且两边都已经聊过——为免把较早那版的聊天洗掉，这里不自动处理，请你选：覆盖＝用你现在的这版；另行保存＝两边都保留；跳过＝什么都不动。）</small>'
+                ? '<br><small>两台设备选择了不同的开场白，之后都有新消息。选「两边都保留」会先把云端聊天另存一份，再上传本机聊天。选「先跳过」不会改动聊天。</small>'
                 : (diff.greetDiff ? '<br><small>（开场白选的那一版不同，不算分叉；上传会带上你现在的这一版）</small>' : '');
             const __customButtons = [];
             if (batchMode) {
-                __customButtons.push({ text: '✅ 全部覆盖', result: ALL_OVER, classes: ['popup-button-ok'] });
-                __customButtons.push({ text: '✅ 全部另行保存', result: ALL_SAVE, classes: ['popup-button-ok'] });
+                __customButtons.push({ text: '全部用本机覆盖云端', result: ALL_OVER, classes: ['popup-button-ok'] });
+                __customButtons.push({ text: '全部聊天都保留两份', result: ALL_SAVE, classes: ['popup-button-ok'] });
             }
-            __customButtons.push({ text: '覆盖', result: CONFLICT_OVERWRITE, classes: ['popup-button-cancel'] });
-            __customButtons.push({ text: '另行保存', result: CONFLICT_SAVE_ELSEWHERE, classes: ['popup-button-cancel'] });
-            __customButtons.push({ text: '跳过', result: CONFLICT_CANCEL, classes: ['popup-button-cancel'] });
+            __customButtons.push({ text: '用本机覆盖云端', result: CONFLICT_OVERWRITE, classes: ['popup-button-cancel'] });
+            __customButtons.push({ text: '两边都保留（推荐）', result: CONFLICT_SAVE_ELSEWHERE, classes: ['popup-button-cancel'] });
+            __customButtons.push({ text: '先跳过', result: CONFLICT_CANCEL, classes: ['popup-button-cancel'] });
             const P = __csPopup();
             const choice = await P.show.confirm(
                 '⚠️ 上传中发现冲突（本地和云端不一样）',
-                `${baseMsg}${__greetNote}<br><small>「另行保存」＝两边都保留。</small>`,
+                decisionBody(`${baseMsg}${__greetNote}<br><small>拿不准时选「两边都保留」，本机和云端两份都会保留。</small>`,true),
                 {
                     defaultResult: CONFLICT_SAVE_ELSEWHERE,
                     okButton: false,
@@ -396,16 +676,29 @@ export function createDialogsUi(deps) {
     async function preResolveUploadConflicts(charName, chatItems, preDecisions, presetDecision = null, avatar = '') {
         const batch = { applyAll: Boolean(presetDecision), decision: presetDecision || 'overwrite' };
         const plans = planPushTargets(charName, chatItems.map((item) => item.file_name));
-        for (const plan of plans) {
-            try {
+        const width = deps.isBatchCommitEnabled?.() ? 3 : 1;
+        for (let start = 0; start < plans.length; start += width) {
+            const slice = plans.slice(start, start + width);
+            const reads = await Promise.allSettled(slice.map(async plan => {
                 const chatText = await getChatContent(plan.localName, charName, avatar);
                 if (!chatText) throw new Error('本机没读到这条聊天');
-                const cloud = await getCloudChat(plan.path, { allowTreeMiss: true });
-                const local = parseJsonlMessages(chatText);
-                const decision = cloud ? await resolveUploadConflict(local, parseJsonlMessages(cloud.content), plan.localName, batch) : 'new';
-                preDecisions.set(plan.localName, { decision, revision: __csCloudChatRevision(cloud) });
-            } catch (error) {
-                preDecisions.set(plan.localName, { error: error.message });
+                const cloud = await getCloudChat(plan.path, width > 1
+                    ? { allowTreeMiss: true, compareText: chatText } : { allowTreeMiss: true });
+                return { chatText, cloud };
+            }));
+            // Keep prompts and "apply to all" decisions in the original order.
+            for (const [i, plan] of slice.entries()) {
+                try {
+                    if (reads[i].status === 'rejected') throw reads[i].reason;
+                    const { chatText, cloud } = reads[i].value;
+                    const local = parseJsonlMessages(chatText);
+                    const decision = cloud ? await resolveUploadConflict(local, parseJsonlMessages(cloud.content), plan.localName, batch) : 'new';
+                    // The host may regenerate header timestamps on each read.
+                    const localDigest = width > 1 ? await localChatDigest(chatText) : null;
+                    preDecisions.set(plan.localName, { decision, revision: __csCloudChatRevision(cloud), localDigest });
+                } catch (error) {
+                    preDecisions.set(plan.localName, { error: error.message });
+                }
             }
         }
     }
@@ -523,6 +816,8 @@ export function createDialogsUi(deps) {
     }
 
     return {
+        viewSyncNotes, notices, summaryNotice, lastNotice: () => lastNotice,
+        bindCommitProgress,
         beginBatchProgress,
         updateBatchProgress,
         endBatchProgress,

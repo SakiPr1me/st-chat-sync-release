@@ -2,7 +2,7 @@
 // Plugin constants, default settings schema, CONFIG_KEEP_KEYS, and settings migration (zero DOM dependency).
 
 export const EXTENSION_NAME = 'st_chat_sync';
-export const PLUGIN_VERSION = '0.15.2';
+export const PLUGIN_VERSION = '0.15.3';
 
 export const DEFAULT_SETTINGS = {
     owner: '',
@@ -26,7 +26,7 @@ export const DEFAULT_SETTINGS = {
     uploadBundle: undefined,
     connSlots: [],
     autoUpdate: true,
-    ghBatchCommit: false,
+    ghBatchCommit: 'auto', // Preserve explicit true (legacy) or false (standard) on upgrade.
     floatEnabled: true,
     branchHud: true,
     floatUploadChat: true,
@@ -55,6 +55,9 @@ export function initSettings(extensionSettings) {
             const def = DEFAULT_SETTINGS[k];
             settings[k] = (def && typeof def === 'object') ? (Array.isArray(def) ? [...def] : { ...def }) : def;
         }
+    }
+    if (![true, false, 'auto'].includes(settings.ghBatchCommit)) {
+        settings.ghBatchCommit = DEFAULT_SETTINGS.ghBatchCommit;
     }
     if (!settings.uiV2) {
         settings.autoSync = false;

@@ -1,8 +1,8 @@
 // 同名卡身份内核（零 DOM 依赖，支持纯 Node 单测与浏览器 ESM 双运行）
 // 职责：cards.json 读写与 CAS 乐观合并、cardBind / cardPending、按内容 SHA 自愈认领、chatOwners 归属、
 //       老单卡 character.png 物化迁移、以及单卡云端安全删除（无静默吞错、共享世界书保护）。
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.2';
-import { b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.15.2';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.3';
+import { b64ToBytes, gitBlobSha } from '../shared/codec.js?b=0.15.3';
 
 export function stemOf(avatar) {
     return String(avatar || '').replace(/\.png$/i, '');
@@ -610,9 +610,9 @@ export function createCardIdentity(deps) {
     // - 单卡模式直接放行（老用户零额外请求）
     // - 多卡模式下：归属他卡 / 卡身份不明 / 读索引失败一律拒绝；write 模式下未归属聊天先经 CAS 抢占归属后再允许写正文！
     async function ensureChatAccessForCard(charName, cloudFileName, avatar, mode = 'read') {
-        const idx = await cardsLoad(charName, true, { strict: true });
+        const { idx, sha } = await cardsLoadRaw(charName, true, { strict: true });
         if (!idx || !Array.isArray(idx.cards) || !isMultiCard(charName, idx)) {
-            return { allowed: true, multi: false, cardId: '', owner: '' };
+            return { allowed: true, multi: false, cardId: '', owner: '', indexSha: sha };
         }
         const cardId = avatar ? await cardIdForAvatar(charName, avatar, { strict: true, idx }) : '';
         if (!cardId) {

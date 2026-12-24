@@ -148,7 +148,7 @@ export function createFloatBallUi(deps) {
     function __csRunInstant(kind) { // 复用官方按钮完整进度/冲突/提示链路
         const btn = document.getElementById(kind === 'upload' ? 'cs_push_chat' : 'cs_pull_chat');
         if (btn) { btn.click(); return; }
-        toastr.warning('面板未就绪——请先打开一次插件面板，再用快捷入口');
+        deps.toastrObj?.warning('请先打开一次云同步面板，再使用快捷入口。');
     }
     // ===== 悬浮球：蓝色能量玻璃球（Canvas 2D；0.12.121） =====
     // 玻璃珠质感（中性材质，深浅主题通用）：淡冷青透光球体 + 内侧极柔暗影 + 左上柔光高光 + 锐利亮点，

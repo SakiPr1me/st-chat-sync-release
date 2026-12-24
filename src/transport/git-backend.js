@@ -1,9 +1,9 @@
 // st-chat-sync / src/transport/git-backend.js
 // First-class GitHub + Gitee backend (delegates GitLab v4 calls to isolated gitlab-backend.js; zero DOM dependency).
 
-import { SyncError, recordDiag, recordNetStat, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.2';
-import { b64Encode, b64Decode } from '../shared/codec.js?b=0.15.2';
-import { createGitLabAdapter } from './gitlab-backend.js?b=0.15.2';
+import { SyncError, recordDiag, recordNetStat, extractSafeErrorMeta } from '../shared/errors.js?b=0.15.3';
+import { b64Encode, b64Decode } from '../shared/codec.js?b=0.15.3';
+import { createGitLabAdapter } from './gitlab-backend.js?b=0.15.3';
 
 export const GH_TREE_FRESH_TTL_MS = 15000;
 export const GH_TREE_LIST_TTL_MS = 300000;

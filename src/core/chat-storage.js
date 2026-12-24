@@ -1,9 +1,9 @@
 // st-chat-sync / src/core/chat-storage.js
 // Adaptive segmented cloud chat storage, manifest validation, syncMap identity mapping, and chat-list maintenance (zero DOM dependency).
 
-import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.2';
-import { sha1Text, gitBlobSha } from '../shared/codec.js?b=0.15.2';
-import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.2';
+import { SyncError, recordDiag } from '../shared/errors.js?b=0.15.3';
+import { sha1Text, gitBlobSha } from '../shared/codec.js?b=0.15.3';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.3';
 
 export const SEG_MIN_MSGS = 200;
 export const SEG_TARGET_BYTES = 1024 * 1024;
@@ -209,7 +209,8 @@ export function createChatStorage({
                 const manifest = parseCloudChatManifest(chatPath, mf);
                 const partTexts = new Array(manifest.parts.length);
                 const normLines = (localMsgLines || []).map((line) => typeof line === 'string' ? line : JSON.stringify(line));
-                const header = await readCloudChatHeader(chatPath, manifest);
+                const parallel = transport.isBatchCommitEnabled?.() || (settings.ghBatchCommit === 'auto' && transport.isGithub?.());
+                const header = parallel ? null : await readCloudChatHeader(chatPath, manifest);
                 const plan = await planPartialDownload(normLines, manifest);
                 for (const i of plan.reuseIdx) partTexts[i] = plan.localSegs[i].join('\n');
                 let next = 0;
@@ -219,11 +220,13 @@ export function createChatStorage({
                         partTexts[i] = await readCloudChatPart(chatPath, manifest.parts[i], i);
                     }
                 };
-                const workers = await Promise.allSettled(Array.from({ length: Math.min(3, plan.downloadIdx.length) }, worker));
+                const pending = Array.from({ length: Math.min(3, plan.downloadIdx.length) }, worker);
+                if (parallel) pending.push(readCloudChatHeader(chatPath, manifest));
+                const workers = await Promise.allSettled(pending);
                 const problem = workers.find((result) => result.status === 'rejected');
                 if (problem) throw problem.reason;
                 return {
-                    content: assembleChatText(header, partTexts),
+                    content: assembleChatText(parallel ? workers.at(-1).value : header, partTexts),
                     sha: mf.sha,
                     manifestText: mf.content,
                     ...(localMsgLines ? { partial: { reused: plan.reuseIdx.length, downloaded: plan.downloadIdx.length } } : {}),
@@ -238,6 +241,15 @@ export function createChatStorage({
     }
 
     async function getCloudChat(chatPath, opts) {
+        // Only the preliminary comparison can reuse local lines. The locked read still fetches every part.
+        if (typeof opts?.compareText === 'string' && transport.isBatchCommitEnabled?.(true)) {
+            const lines = opts.compareText.split('\n').filter(line => line.trim());
+            if (lines.length) {
+                const first = JSON.parse(lines[0]);
+                if (first && typeof first === 'object' && !('mes' in first)) lines.shift();
+                return readCloudChatSnapshot(chatPath, lines, opts);
+            }
+        }
         return readCloudChatSnapshot(chatPath, undefined, opts);
     }
 
@@ -258,7 +270,62 @@ export function createChatStorage({
         return false;
     }
 
-    async function putCloudChat(chatPath, jsonlText, message, expectedCloud) {
+    async function putCloudChat(chatPath, jsonlText, message, expectedCloud, current) {
+        return writeChat(chatPath, jsonlText, message, expectedCloud, null, current);
+    }
+
+    // New, unmapped chats only. Prepare with the same validation and segmentation as a single chat.
+    async function putNewChatGroup(charName, jobs, checkTarget) {
+        if (!transport.isBatchCommitEnabled?.(true) || jobs.length < 2 || jobs.length > 6
+            || !charName || /[\\/\r\n\0]/.test(charName) || charName === '.' || charName === '..') return null;
+        checkTarget();
+        const base = await transport.captureBatchBase({group:true});
+        checkTarget();
+        if (!base?.treeComplete || !(base.treeMap instanceof Map)) return null;
+        const dir = 'sync/' + charName;
+        const index = dir + '/cards.json';
+        if (base.treeMap.has(index)) return null;
+        const cardPath = dir + '/character.png';
+        const lastCard = settings.lastCloudSha?.[cardPath];
+        if (base.treeMap.has(cardPath + '.manifest.json')) return null;
+        if (lastCard && base.treeMap.get(cardPath)?.sha !== lastCard) {
+            throw new SyncError('云端角色已变化，已暂停聊天上传', { category: 'conflict', path: cardPath });
+        }
+        const files = [], preconditions = [{ path: index, expectedSha: null }];
+        const paths = new Set();
+        for (const job of jobs) {
+            const p = job.p;
+            if (job.cloud || job.plan.mapped || job.decision !== 'new' || p !== dir + '/chats/' + job.plan.localName
+                || !/^[^\\/\r\n\0]+\.jsonl$/i.test(job.plan.localName) || isChatInternalFileName(p)
+                || paths.has(p) || settings.lastCloudSha?.[p]) return null;
+            paths.add(p);
+            if (base.treeMap.has(p) || base.treeMap.has(manifestPathOf(p))) {
+                throw new SyncError('云端已出现同名聊天，已停止批量上传', { category: 'conflict', path: p });
+            }
+            const plan = await writeChat(p, job.text, '', null, base);
+            files.push(...plan.batchFiles);
+            preconditions.push(...plan.preconditions);
+        }
+        // Each successful group publishes its list together with its chat manifests.
+        const listPath = dir + '/chat-list.json';
+        const listMeta = await transport.getMetaAtBase(base,listPath);
+        const currentList = listMeta.exists ? await transport.readTextAtBase(base,listPath,listMeta) : null;
+        const prior = currentList ? JSON.parse(currentList.content) : {files:[]};
+        if (!Array.isArray(prior?.files)) throw new Error('云端聊天列表无法读取，请先检查云端。');
+        const merged = [...new Set([...prior.files,...jobs.map(j=>j.plan.localName)])];
+        preconditions.push({path:listPath,expectedSha:listMeta.sha || null});
+        files.push({path:listPath,kind:'text',content:JSON.stringify({...prior,files:merged},null,2)});
+        if (files.length > 20 || files.reduce((n,f) => n + new TextEncoder().encode(f.content).length, 0) > 4 * 1024 * 1024) return null;
+        checkTarget();
+        const res = await transport.commitBatch({ group:true, baseSnapshot: base, files, preconditions, checkTarget,
+            inlineChatText: true, message: 'sync new chats' });
+        checkTarget();
+        const shas = jobs.map(j => res?.fileShas?.[manifestPathOf(j.p)]);
+        if (!res?.applied || shas.some(s => !/^[a-f0-9]{40}$/i.test(s))) throw new Error('未确认聊天保存结果');
+        return shas;
+    }
+
+    async function writeChat(chatPath, jsonlText, message, expectedCloud, prepareBase, current) {
         const lines = String(jsonlText).split('\n').filter((line) => line.trim());
         let first = null;
         if (lines.length) {
@@ -290,19 +357,33 @@ export function createChatStorage({
         // Pinned to ONE explicit baseCommitSha with full preconditions on manifest, legacy .jsonl, and createOnly new paths.
         if (
             typeof transport.isBatchCommitEnabled === 'function'
-            && transport.isBatchCommitEnabled()
+            && transport.isBatchCommitEnabled(Boolean(prepareBase))
             && typeof transport.captureBatchBase === 'function'
             && typeof transport.commitBatch === 'function'
         ) {
             let useSingleFallback = false;
             for (let batchAttempt = 0; batchAttempt < 2; batchAttempt++) {
-                const base = await transport.captureBatchBase();
+                current?.checkTarget();
+                const early = current?.pending ? await current.pending : null;
+                current?.checkTarget();
+                const reuse = early?.scopedChat && !early.emptyRepo;
+                const base = prepareBase || (reuse && batchAttempt === 0 ? early : await transport.captureBatchBase({scopedChat:true}));
+                // A concurrent owner change invalidates single-card permission, including on retry.
+                if (current?.indexPath && base && !base.disabled && !base.emptyRepo) {
+                    const index = await transport.getMetaAtBase(base, current.indexPath);
+                    if (index.exists ? index.type !== 'blob' || !index.sha || index.sha !== current.indexSha : current.indexSha) throw conflict();
+                }
+                current?.checkTarget();
                 if (!base || base.disabled || base.emptyRepo) {
                     useSingleFallback = true;
                     break;
                 }
                 const prevMeta = await transport.getMetaAtBase(base, manifestPath);
-                const previousAtBase = prevMeta.exists ? await transport.readTextAtBase(base, manifestPath, prevMeta) : null;
+                const known = expectedCloud?.manifestText;
+                const exact = prevMeta.type === 'blob' && typeof known === 'string'
+                    && prevMeta.sha === expectedCloud.sha && prevMeta.sha === await gitBlobSha(new TextEncoder().encode(known));
+                const previousAtBase = exact ? { content: known, sha: prevMeta.sha }
+                    : prevMeta.exists ? await transport.readTextAtBase(base, manifestPath, prevMeta) : null;
                 const prevTombstoneAtBase = previousAtBase ? parseDeletingChatManifest(chatPath, previousAtBase) : null;
                 if (prevTombstoneAtBase) {
                     if (expectedCloud !== undefined && expectedCloud !== null) throw conflict();
@@ -331,6 +412,7 @@ export function createChatStorage({
                     try {
                         const fm = await transport.getMetaAtBase(base, filePath);
                         if (!fm.exists) return false;
+                        if (fm.type === 'blob' && fm.sha === await gitBlobSha(new TextEncoder().encode(expectedText))) return true;
                         const ft = await transport.readTextAtBase(base, filePath, fm);
                         if (!ft || typeof ft.content !== 'string') return false;
                         return (await sha1Text(ft.content)) === expectedSha && ft.content === expectedText;
@@ -379,11 +461,14 @@ export function createChatStorage({
                     batchFiles.push({ path: oldFile, kind: 'delete' });
                 }
 
+                if (prepareBase) return { batchFiles, preconditions };
                 try {
                     const res = await transport.commitBatch({
                         baseSnapshot: base,
                         message: `${message} (atomic chat)`,
                         files: batchFiles,
+                        inlineChatText: batchFiles.length <= 20,
+                        checkTarget: current?.checkTarget,
                         preconditions,
                         allowLargeSingleObject: true,
                     });
@@ -421,6 +506,8 @@ export function createChatStorage({
                 throw conflict();
             }
         }
+        current?.checkTarget();
+        if (prepareBase) throw new Error('批量上传已关闭，已停止准备聊天');
 
         const previous = await transport.getText(manifestPath);
         const prevTombstone = previous ? parseDeletingChatManifest(chatPath, previous) : null;
@@ -633,6 +720,7 @@ export function createChatStorage({
         getCloudChat,
         getCloudChatSmart,
         putCloudChat,
+        putNewChatGroup,
         __cleanupSegmentFiles,
         syncMapFor,
         localNameOf,
