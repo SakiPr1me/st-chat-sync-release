@@ -2,10 +2,10 @@
 // 严禁包含聊天正文、角色私密内容、令牌/密钥/CF 访问码；所有输出均经 redactSecrets 双重脱敏。
 
 import {
-    redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.3';
-import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.3';
-import { classifyChatDiff, parseJsonlMessages, localChatDigest } from '../core/chat-merge.js?b=0.15.3';
-import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.3';
+    redactSecrets, redactPathsAndNames, formatDiagReport, getDiagLog, formatNetStatsSummary } from '../shared/errors.js?b=0.15.4';
+import { PLUGIN_VERSION } from '../shared/state.js?b=0.15.4';
+import { classifyChatDiff, parseJsonlMessages, localChatDigest } from '../core/chat-merge.js?b=0.15.4';
+import { stemOf as __stemOf } from '../core/card-identity.js?b=0.15.4';
 
 export const CONFLICT_OVERWRITE = 3001;
 export const CONFLICT_SAVE_ELSEWHERE = 3002;

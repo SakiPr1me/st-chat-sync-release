@@ -1,8 +1,8 @@
 // st-chat-sync / src/transport/cf-backend.js
 // Isolated Cloudflare Pages/D1 compatibility adapter (zero DOM dependency).
 
-import { SyncError, recordDiag, recordNetStat } from '../shared/errors.js?b=0.15.3';
-import { b64Encode, b64Decode, bytesToB64 } from '../shared/codec.js?b=0.15.3';
+import { SyncError, recordDiag, recordNetStat } from '../shared/errors.js?b=0.15.4';
+import { b64Encode, b64Decode, bytesToB64 } from '../shared/codec.js?b=0.15.4';
 
 export const CF_NET = { stallMs: 20000, capMs: 120000, maxTry: 3, waitMinMs: 1000, waitMaxMs: 3000 };
 
@@ -64,7 +64,10 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
     const secrets = () => [settings.cfKey];
     let serverCaps = { base: '', version: '', createOnly: false, atomicDelete: false };
 
+    let generation = 0;
+    const validVersion = v => typeof v === 'string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(v) ? v : '';
     function versionAtLeast(ver, minTuple) {
+        if (!validVersion(ver)) return false;
         const parts = String(ver || '').trim().split('.').map((x) => Number(x));
         if (!parts.length || parts.some((n) => !Number.isFinite(n))) return false;
         for (let i = 0; i < minTuple.length; i++) {
@@ -78,7 +81,21 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
 
     const CFBackend = {
         get base() { return getCfRoot(); },
-        get capabilities() { return { ...serverCaps }; },
+        get capabilities() {
+            return serverCaps.base === this.base ? { ...serverCaps } : { version: '', createOnly: false, atomicDelete: false };
+        },
+        resetCapabilities() {
+            generation++;
+            serverCaps = { base: this.base, version: '', createOnly: false, atomicDelete: false };
+            try { this.onCapabilities?.(); } catch { /* UI must not affect transport */ }
+        },
+        protectionMessage(deleting) {
+            const reason = deleting ? '为避免误删云端的新内容，已暂停这次删除。' : '为避免覆盖云端已有内容，已暂停这次上传。';
+            const v = this.capabilities.version;
+            return reason + (v && !versionAtLeast(v, [1,0,deleting ? 3 : 2])
+                ? 'Cloudflare 同步服务版本较旧（' + v + '）。请打开「连接配置」查看「如何更新」，更新后点「重新检测」。'
+                : '暂时无法确认 Cloudflare 的保护功能。请在「连接配置」点「重新检测」，先不用重新部署。');
+        },
         supportsCreateOnly() {
             return serverCaps.base === this.base && serverCaps.createOnly === true;
         },
@@ -88,7 +105,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
         assertWritePrecondition(path, opts = {}) {
             if (opts && opts.createOnly && !opts.sha && !this.supportsCreateOnly()) {
                 const er = new SyncError(
-                    '当前自建 Cloudflare 后端不支持原子「仅不存在时创建」（需要 _worker.js ≥ 1.0.2），为防止双端首次上传互相覆盖已停止写入：' + path,
+                    this.protectionMessage(false),
                     { category: 'conflict', code: 'CF_CREATE_ONLY_UNSUPPORTED', path },
                 );
                 recordDiag('warn', 'cf-create-only', er.message, { path, serverVersion: serverCaps.version || 'unknown' }, secrets());
@@ -96,26 +113,31 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
             }
             if (opts && opts.requireAtomicDelete && !this.supportsAtomicDelete()) {
                 const er = new SyncError(
-                    '当前自建 Cloudflare 后端不支持原子条件删除（需要 _worker.js ≥ 1.0.3），为防止跨实例误删新版聊天已停止删除：' + path,
+                    this.protectionMessage(true),
                     { category: 'conflict', code: 'CF_ATOMIC_DELETE_UNSUPPORTED', path },
                 );
                 recordDiag('warn', 'cf-atomic-delete', er.message, { path, serverVersion: serverCaps.version || 'unknown' }, secrets());
                 throw er;
             }
         },
-        captureCapabilities(r) {
-            try {
-                const caps = String(r.headers.get('x-ywp-capabilities') || '').toLowerCase();
-                const ver = String(r.headers.get('x-ywp-version') || '').trim();
-                const capTokens = caps.split(/[\s,]+/).filter(Boolean);
-                const hasCreateOnly = capTokens.includes('create-only') || versionAtLeast(ver, [1, 0, 2]);
-                const hasAtomicDelete = capTokens.includes('atomic-delete') || versionAtLeast(ver, [1, 0, 3]);
-                if (caps || ver) {
-                    serverCaps = { base: this.base, version: ver, createOnly: hasCreateOnly, atomicDelete: hasAtomicDelete };
-                } else if (serverCaps.base !== this.base) {
-                    serverCaps = { base: this.base, version: '', createOnly: false, atomicDelete: false };
-                }
-            } catch { /* non-critical */ }
+        captureCapabilities(r, identity, base = this.base) {
+            if (base !== this.base || (!r.ok && r.status !== 404)) return;
+            const header = (r.headers.get('x-ywp-version') || '').trim();
+            const tokens = (r.headers.get('x-ywp-capabilities') || '').toLowerCase().split(/[\s,]+/).filter(Boolean);
+            if (!identity && !header && !tokens.length) return;
+            if (identity && (identity.ok !== true || identity.service !== 'ywp-sync-cf')) {
+                this.resetCapabilities();
+                return;
+            }
+            const body = identity?.ok === true && identity.service === 'ywp-sync-cf' ? identity.version : '';
+            const mismatch = header && body && header !== body;
+            const version = mismatch ? '' : validVersion(header || body);
+            serverCaps = {
+                base, version,
+                createOnly: !mismatch && (tokens.includes('create-only') || versionAtLeast(version, [1,0,2])),
+                atomicDelete: !mismatch && (tokens.includes('atomic-delete') || versionAtLeast(version, [1,0,3])),
+            };
+            try { this.onCapabilities?.(); } catch { /* UI must not affect transport */ }
         },
         isCf() { return true; },
         isGithub() { return false; },
@@ -161,6 +183,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
             }
         },
         async req(path, opts = {}) {
+            const base = this.base, epoch = generation;
             const method = opts.method || 'GET';
             const isRead = (method === 'GET' || method === 'HEAD');
             const timeout = opts.timeout || 45000;
@@ -204,7 +227,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
                 throw er;
             }
             this.captureQuota(r);
-            this.captureCapabilities(r);
+            if (epoch === generation && base === this.base && url !== base + '/api-test') this.captureCapabilities(r, undefined, base);
             if (!r.ok && r.status !== 404) {
                 const txt = await r.clone().text().catch(() => '');
                 const er = this.errOf(r, path, txt);
@@ -300,7 +323,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
             } else if (opts && opts.createOnly) {
                 if (!this.supportsCreateOnly()) {
                     const er = new SyncError(
-                        '当前自建 Cloudflare 后端不支持原子「仅不存在时创建」（需要 _worker.js ≥ 1.0.2），为防止双端首次上传互相覆盖已停止写入：' + path,
+                        this.protectionMessage(false),
                         { category: 'conflict', code: 'CF_CREATE_ONLY_UNSUPPORTED', path },
                     );
                     recordDiag('warn', 'cf-create-only', er.message, { path, serverVersion: serverCaps.version || 'unknown' }, secrets());
@@ -344,7 +367,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
             } else if (opts && opts.createOnly) {
                 if (!this.supportsCreateOnly()) {
                     const er = new SyncError(
-                        '当前自建 Cloudflare 后端不支持原子「仅不存在时创建」（需要 _worker.js ≥ 1.0.2），为防止双端首次上传互相覆盖已停止写入：' + path,
+                        this.protectionMessage(false),
                         { category: 'conflict', code: 'CF_CREATE_ONLY_UNSUPPORTED', path },
                     );
                     recordDiag('warn', 'cf-create-only', er.message, { path, serverVersion: serverCaps.version || 'unknown' }, secrets());
@@ -390,7 +413,7 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
         async deleteFile(path, sha, _message = 'delete', opts = {}) {
             if (opts && opts.requireConditional && sha && !this.supportsAtomicDelete()) {
                 const er = new SyncError(
-                    '当前自建 Cloudflare 后端不支持原子条件删除（需要 _worker.js ≥ 1.0.3），为防止跨实例误删新版聊天已停止删除：' + path,
+                    this.protectionMessage(true),
                     { category: 'conflict', code: 'CF_ATOMIC_DELETE_UNSUPPORTED', path },
                 );
                 recordDiag('warn', 'cf-atomic-delete', er.message, { path, serverVersion: serverCaps.version || 'unknown' }, secrets());
@@ -422,15 +445,19 @@ export function createCFBackend({ settings, getCfRoot, encPath, evictChatsDirOf,
         },
         async history() { return []; },
         async test() {
-            const r = await this.req('', { absUrl: `${this.base}/api-test` });
+            const base = this.base, epoch = generation;
+            const r = await this.req('', { absUrl: base + '/api-test' });
             if (!r.ok) throw this.errOf(r, '/api-test', await r.text().catch(() => ''));
             const j = await r.json().catch(() => ({}));
+            if (epoch === generation) this.captureCapabilities(r, j, base);
             return j.username || j.login || j.service || 'OK';
         },
         async usage() {
-            const r = await this.req('', { absUrl: `${this.base}/api-test` });
+            const base = this.base, epoch = generation;
+            const r = await this.req('', { absUrl: base + '/api-test' });
             if (!r.ok) return null;
             const j = await r.json().catch(() => ({}));
+            if (epoch === generation) this.captureCapabilities(r, j, base);
             return { bytes: Number(j.bytes) || 0, files: Number(j.files) || 0 };
         },
     };

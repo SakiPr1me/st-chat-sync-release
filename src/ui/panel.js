@@ -1,22 +1,22 @@
 // 设置面板 UI 渲染、差异徽章、云端占用、连接槽位管理、事件接线与一键脱敏诊断入口
 // 保持全部原有交互、DOM ID 与 #cs_pull_sel / #cs_pull_all 按钮覆盖授权语义。
 
-import { createSelfUpdater } from '../../self-update.js?b=0.15.3';
-import { recordDiag } from '../shared/errors.js?b=0.15.3';
-import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.3';
+import { createSelfUpdater } from '../../self-update.js?b=0.15.4';
+import { recordDiag } from '../shared/errors.js?b=0.15.4';
+import { sha1Text, gitBlobSha, jsonStableString, safeName as __safeName, csCfgDecode } from '../shared/codec.js?b=0.15.4';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION,
     CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH,
-} from '../shared/state.js?b=0.15.3';
-import { __csCfApiMsg } from '../transport/interface.js?b=0.15.3';
-import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.3';
-import { __csFloorCount } from '../core/chat-merge.js?b=0.15.3';
-import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.3';
-import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.3';
+} from '../shared/state.js?b=0.15.4';
+import { createCFBackend } from '../transport/cf-backend.js?b=0.15.4';
+import { SEG_MIN_MSGS, SEG_TARGET_BYTES, __csChatStemOf, splitChatSegmentsBySize } from '../core/chat-storage.js?b=0.15.4';
+import { __csFloorCount } from '../core/chat-merge.js?b=0.15.4';
+import { stemOf as __stemOf, entryOf as __entryOf, cardKeyLocal as __cardKeyLocal, cardKeyCloud as __cardKeyCloud } from '../core/card-identity.js?b=0.15.4';
+import { CARD_CHUNK_CHARS } from '../adapters/char-chat.js?b=0.15.4';
 import {
     CONN_PRESET_GROUPS, THEME_CLOUD_DIR, REGEX_CLOUD_DIR, API_CLOUD_DIR,
-} from '../adapters/config-items.js?b=0.15.3';
-import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.3';
+} from '../adapters/config-items.js?b=0.15.4';
+import { FULL_ARCHIVE_LATEST } from '../adapters/archive-bundle.js?b=0.15.4';
 
 export function createPanelUi(deps) {
     const {
@@ -100,7 +100,7 @@ export function createPanelUi(deps) {
         CS_FLOAT_PAGES,
         csBase: __csBase,
         csCfRoot: __csCfRoot,
-        csIsCF,
+        csIsCF, CFBackend,
         csConfigured,
         csPlatformName,
         csBackendLabel,
@@ -504,8 +504,25 @@ export function createPanelUi(deps) {
                             </div>
                             </div>
                             <div id="${id}_cf_row" style="display:none">
+                            <div id="${id}_cf_status" style="margin:8px 0 12px;padding:12px;border:1px solid var(--SmartThemeBorderColor,#8886);border-inline-start:3px solid #8797ab;border-radius:12px;background:rgba(128,145,170,.08);line-height:1.55;overflow-wrap:anywhere">
+                                <div role="status" aria-live="polite">
+                                    <strong id="${id}_cf_title">Cloudflare 同步服务</strong>
+                                    <div id="${id}_cf_note" style="font-size:.91em;margin:4px 0 9px"></div>
+                                </div>
+                                <button type="button" class="cs-btn" id="${id}_cf_check" style="min-height:44px">重新检测</button>
+                                <details style="margin-top:6px;font-size:.92em">
+                                    <summary style="cursor:pointer;padding:10px 0">如何更新已有的云端服务？</summary>
+                                    <p>只更新酒馆插件不会更新云端。请让当初搭建服务的人操作，别把访问码或配置串发给别人。</p>
+                                    <ol style="padding-inline-start:1.4em">
+                                        <li>先备份原数据库。用原来的设备和 Cloudflare 账号，核对原站点（Pages）和数据库（D1）。不要删除或新建。</li>
+                                        <li>使用下方对应的部署命令。Windows 请在原来有 deploy-state.json 的文件夹打开 CMD。手机请用原来的 Termux 环境。找不到原部署记录或名称对不上，先停下。</li>
+                                        <li>确认脚本已下载新版并更新原站点。沿用原固定地址和访问码，点「重新检测」。如果仍显示旧版，请核对地址和下载结果。</li>
+                                    </ol>
+                                    <b>检测通过后，请手动重试刚才的操作。</b>
+                                </details>
+                            </div>
                             <div id="${id}_cf_deploy">
-                            <div class="cs-group-title">一键部署（点下面那行命令＝复制，粘到电脑CMD或手机 Termux 里跑）</div>
+                            <div class="cs-group-title">部署命令 · 点一下复制（已有云端请先看上方更新说明）</div>
                             <button id="${id}_cf_cmd_win" type="button" class="cs-btn cs-btn-cmd" title="点一下就是复制这行命令（Windows：粘进 CMD 窗口按回车）"><span class="cs-cmd-tag">Windows（CMD）</span>${escapeHtml(CS_CF_DEPLOY_CMD_WIN)}</button>
                             <button id="${id}_cf_cmd_sh" type="button" class="cs-btn cs-btn-cmd" title="点一下就是复制这行命令（手机 Termux / Linux / macOS）"><span class="cs-cmd-tag">手机/Linux/macOS</span>${escapeHtml(CS_CF_DEPLOY_CMD_SH)}</button>
                             </div>
@@ -513,7 +530,7 @@ export function createPanelUi(deps) {
                             <label class="cs-label" for="${id}_cf_cfg">配置串（贴进来自动填好下面两栏）</label>
                             <input id="${id}_cf_cfg" class="text_pole" style="width:100%;box-sizing:border-box" placeholder="粘贴 ywp1: 开头的那一整行" value="" autocomplete="off">
                             <div class="cs-sep"></div>
-                            <label class="cs-label" for="${id}_cf_url">后端地址（部署脚本会给你）</label>
+                            <label class="cs-label" for="${id}_cf_url">云端地址（请用原站点的固定地址）</label>
                             <input id="${id}_cf_url" class="text_pole" style="width:100%;box-sizing:border-box" placeholder="https://ywp-sync-xxxxxx.pages.dev（固定地址）" value="${escapeHtml(settings.cfUrl || '')}" autocomplete="off">
                             <div class="cs-sep"></div>
                             <label class="cs-label" for="${id}_cf_key">访问码（部署脚本给你的那串）</label>
@@ -1333,6 +1350,11 @@ export function createPanelUi(deps) {
         $('cs_platform')?.addEventListener('change', () => {
             const v = String($('cs_platform').value || '').trim();
             const wasCF = csIsCF();
+            if (wasCF || v === 'cf') {
+                cloudRevision++;
+                $('cs_testresult').textContent = '';
+                CFBackend.resetCapabilities();
+            }
             if (v === 'cf') { settings.backend = 'cf'; settings.server = ''; }
             else { settings.backend = ''; settings.server = v; }
             try { __csSyncBackendRows(); } catch { }
@@ -1355,6 +1377,7 @@ export function createPanelUi(deps) {
             if (tr) tr.style.display = isCF ? 'none' : '';
             if (ts) ts.style.display = isCF ? 'none' : '';
             if (cr) cr.style.display = isCF ? '' : 'none';
+            if (isCF) renderCloudStatus();
             if (gbr) gbr.style.display = isGH ? '' : 'none';
         }
         window.__csSyncBackendRows = __csSyncBackendRows;
@@ -1398,6 +1421,7 @@ export function createPanelUi(deps) {
                 if (urlInp) urlInp.value = cfg.u;
                 if (keyInp) keyInp.value = cfg.k;
                 __csCfNameFromCfg = String(cfg.n || '');
+                cloudEdited();
                 hint('✅ 已自动填写地址和访问码');
                 return true;
             };
@@ -1471,93 +1495,133 @@ export function createPanelUi(deps) {
             m.addEventListener('click', (ev) => { ev.stopPropagation(); });
             document.getElementById('__cfg_close').addEventListener('click', () => { try { window.__csCfGuideOpen = false; } catch { } __csCloseMask(m); __csUnlockBgScroll(); });
         }
-        // CF 档「连接」自检（设计 §2.6：① 存活探针 → ② 带码问身份 → ③ 五目录盘点 → ④ 成功才固化 + 清残留）
-        async function __csCfConnect() {
-            const out = document.getElementById('cs_testresult');
-            const write = (t) => { if (out) out.textContent = t; };
-            const append = (t) => { if (out) out.textContent = String(out.textContent || '') + t; };
-            write('测试中…');
-            const root = String(($('cs_cf_url') || {}).value || '').trim().replace(/\/+$/, '');
-            const key = String(($('cs_cf_key') || {}).value || '').trim();
-            const diagBase = { server: 'cf · ' + root, tokenLen: key.length, tokenHead: key.slice(0, 4), tokenTail: key.slice(-4) };
-            // ★0.13.36（P2 修复）：提前落内存前的原值（失败回滚用）与"换后端清缓存"判据（必须提前算）
-            let __cfPrevCfg = null; let __cfChanged = null;
+        let checkingCloud = false, cloudRevision = 0;
+        function cloudForm() {
+            return [String($('cs_cf_url')?.value || '').trim().replace(/\/+$/, ''), String($('cs_cf_key')?.value || '').trim()];
+        }
+        function renderCloudStatus(title, note, tone = '#8797ab') {
+            const box = $('cs_cf_status');
+            if (!box) return;
+            if (!title) {
+                const [url, key] = cloudForm();
+                const caps = url && key && url === __csCfRoot() && key === settings.cfKey ? CFBackend.capabilities : {};
+                const v = caps.version ? ' · ' + caps.version : '';
+                if (caps.createOnly && caps.atomicDelete) {
+                    title = '云端保护已就绪' + v;
+                    note = '支持安全上传和删除。如果刚更新过，请手动重试之前的操作。';
+                    tone = '#46b995';
+                } else if (caps.version && (!caps.createOnly || !caps.atomicDelete)) {
+                    title = '请更新 Cloudflare 同步服务' + v;
+                    note = (caps.createOnly ? '可以上传。为避免误删，部分删除操作会暂停。' : '为避免覆盖已有内容，新文件上传会暂停。') + ' 请按下方说明更新原站点，建议使用 1.0.3 或更高版本。';
+                    tone = '#da993e';
+                } else {
+                    title = 'Cloudflare 同步服务';
+                    note = !url || !key ? '填好地址和访问码，点「连接」就会自动检查云端版本。' : '尚未确认全部保护功能。请点「重新检测」，先不用重新部署。';
+                }
+            }
+            box.style.borderInlineStartColor = tone;
+            $('cs_cf_title').textContent = title;
+            $('cs_cf_note').textContent = note;
+        }
+        function cloudEdited() {
+            cloudRevision++;
+            if ($('cs_testresult')) $('cs_testresult').textContent = '';
+            renderCloudStatus();
+        }
+        for (const id of ['cs_cf_url','cs_cf_key']) $(id)?.addEventListener('input', cloudEdited);
+        CFBackend.onCapabilities = () => { if (csIsCF() && !checkingCloud) renderCloudStatus(); };
+        $('cs_cf_check')?.addEventListener('click', () => __csCfConnect(true));
+        renderCloudStatus();
+        async function __csCfConnect(recheck = false) {
+            if (checkingCloud || $('cs_platform')?.value !== 'cf') return;
+            const [root, key] = cloudForm();
+            const revision = cloudRevision;
+            const savedRoot = __csCfRoot(), savedKey = settings.cfKey;
+            const changed = !csIsCF() || savedRoot !== root || savedKey !== key;
+            const current = () => revision === cloudRevision && $('cs_platform')?.value === 'cf' && cloudForm()[0] === root && cloudForm()[1] === key
+                && savedRoot === __csCfRoot() && savedKey === settings.cfKey;
+            const out = $('cs_testresult');
+            const buttons = [$('cs_test'), $('cs_cf_check')].filter(Boolean);
+            checkingCloud = true;
+            buttons.forEach(b => b.disabled = true);
+            out.textContent = '';
+            renderCloudStatus('正在检查云端…', '只读取服务信息，不会上传或删除文件。');
+            let advice = '请检查网络和云端固定地址，稍后重新检测。';
             try {
-                if (!root) throw new Error('请填后端地址：部署脚本打印的那一行里的 https://…pages.dev（去掉开头随机码的 https://项目名.pages.dev 是固定地址，示例后端 = ' + CS_CF_ADDR_FIXED_EXAMPLE + '）');
-                let u0 = null;
-                try { u0 = new URL(root); } catch { throw new Error('这个地址不合法：要以 http:// 或 https:// 开头，整段复制部署脚本打印的那一行'); }
-                if (!/^https?:$/.test(u0.protocol)) throw new Error('后端地址只支持 http/https');
-                if (!key) throw new Error('请填访问码（部署脚本给你的那串）');
-                // ① 存活探针（不带码）——先分清"地址不对"和"码不对"
-                let alive = null, aliveErr = '';
-                try {
-                    const r0 = await fetch(root + '/', { cache: 'no-store', signal: AbortSignal.timeout(20000) });
-                    if (r0.ok) alive = await r0.json().catch(() => null);
-                    else aliveErr = 'HTTP ' + r0.status;
-                } catch (e) { aliveErr = String((e && e.message) || e).slice(0, 80); }
-                if (!alive || alive.ok !== true || alive.service !== 'ywp-sync-cf') {
-                    const extra = aliveErr ? ' · 原始信息：' + aliveErr
-                        : ' · 这个地址答的不是本插件的自建后端（看到的是别的服务：' + String((alive && (alive.service || alive.hint)) || '?').slice(0, 40) + '）';
-                    const e = new Error('地址打不开：域名 / DNS / 部署还没生效（Pages 首次约 1 分钟）/ 运营商拦截 · 也核一下地址是不是填错了（脚本每次重新部署打印的地址带随机码、会变；去掉开头随机码的 https://项目名.pages.dev 才是固定地址，示例 = ' + CS_CF_ADDR_FIXED_EXAMPLE + '）' + extra);
-                    e.csDiag = { url: root + '/', status: 0, statusText: aliveErr, ...diagBase, body: '' };
-                    throw e;
+                if (!root || !key) { advice = '请先填写云端地址和访问码，再点「连接」。'; return; }
+                if (recheck && changed) { advice = '连接信息有变化，请先点下方「连接」确认新地址和访问码。'; return; }
+                let url;
+                try { url = new URL(root); } catch {}
+                if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+                    advice = '请填写以 https:// 或 http:// 开头的云端地址，不要附带访问码或其他参数。'; return;
                 }
-                // ② 带访问码问身份（等价 GitHub /user）
-                let r = null, txt = '';
-                try {
-                    r = await fetch(root + '/api-test', { headers: { 'X-YWP-KEY': key }, cache: 'no-store', signal: AbortSignal.timeout(30000) });
-                    txt = await r.clone().text().catch(() => '');
-                } catch (e) {
-                    const e2 = new Error('连不上：请求发不出去（网络 / 代理 / 拦截）· 原始信息：' + String((e && e.message) || e).slice(0, 80));
-                    e2.csDiag = { url: root + '/api-test', status: 0, statusText: '', ...diagBase, body: '' };
-                    throw e2;
+                if (!changed) CFBackend.resetCapabilities();
+                const read = (path, auth) => fetch(root + path, {
+                    headers: auth ? { 'X-YWP-KEY': key } : {}, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(20000),
+                });
+                const probe = await read('/', false);
+                const alive = probe.ok && await probe.json().catch(() => null);
+                if (!alive?.ok || alive.service !== 'ywp-sync-cf') {
+                    advice = '没有找到一键云同步服务。请核对原站点的固定地址，刚部署完可稍等再试。'; return;
                 }
+                if (!current()) return;
+                const r = await read('/api-test', true);
                 if (!r.ok) {
-                    const e = new Error(__csCfApiMsg(r.status, txt));
-                    e.csDiag = { url: root + '/api-test', status: r.status, statusText: r.statusText || '', ...diagBase, body: String(txt || '').slice(0, 200) };
-                    throw e;
+                    advice = [401,403].includes(r.status) ? '访问验证未通过。请核对原站点和完整访问码，别把访问码发给别人。'
+                        : '云端暂时无法完成检查（' + r.status + '）。请稍后重试。';
+                    return;
                 }
-                let j = {}; try { j = JSON.parse(txt) || {}; } catch { j = {}; }
-                const dbq = r.headers.get('x-ywp-db-queries');
-                write(`✅ 已连接：${String(j.service || 'ywp-sync')} v${String(j.version || '?')} · 云端已有 ${Number(j.files) || 0} 个文件 / ${__fmtBytes(Number(j.bytes) || 0)}\n（免费档不按请求数限流，所以没有"本小时还剩"那一行${dbq ? '；这次请求用了 ' + dbq + ' 趟数据库' : ''}）`);
-                // ★0.13.36（TT 冒烟支 P2）：盘点走 listEntries ⇒ 用的是 settings.cfUrl；首连时它还没写 ⇒ URL 退化成
-                //   相对路径、打到酒馆自己的源、SPA 兜底 200+HTML ⇒ 五行恒 0（假读数；改成另一个后端再连还会显示上一个后端的数）。
-                //   ⇒ 先记原值（失败回滚）+ 把框里填的值落进内存，再盘点；④ 照旧固化（槽位/时间戳/清缓存全保留）。
-                __cfPrevCfg = { backend: settings.backend, cfUrl: settings.cfUrl, cfKey: settings.cfKey };
-                __cfChanged = !csIsCF() || __csCfRoot() !== root || String(settings.cfKey || '') !== key;
-                settings.backend = 'cf'; settings.cfUrl = root; settings.cfKey = key;
-                // ③ 五目录盘点（与 git 档同一套读取方法，直证各列表链路）
-                const parts = ['角色(sync)', '预设(connections/openai)', '主题(themes)', '全局正则(regex)', '人设(personas)'];
-                const dirs = ['sync', 'config-sync/connections/openai', 'config-sync/themes', 'config-sync/regex', 'config-sync/user/personas'];
-                for (let i = 0; i < parts.length; i++) {
-                    try {
-                        const arr = await Gitee.listEntries(dirs[i]);
-                        const n = Array.isArray(arr) ? arr.filter((x) => x.type === (dirs[i] === 'sync' ? 'dir' : 'file')).length : 0;
-                        append(`\n${parts[i]}: ${n} 个${dirs[i] === 'sync' ? '角色' : '文件'}`);
-                    } catch (e2) { append(`\n${parts[i]}: ❌ ${(e2 && e2.message) || e2}`); }
+                const j = await r.json().catch(() => null);
+                if (j?.ok !== true || j.service !== 'ywp-sync-cf') {
+                    advice = '云端返回的信息不完整。请核对地址，再重新检测。'; return;
                 }
-                // ④ 成功才固化（与现有"连接成功才写 settings"口径一致）+ 换后端清残留（硬坑③）
-                const changed = (__cfChanged === null) ? (!csIsCF() || __csCfRoot() !== root || String(settings.cfKey || '') !== key) : __cfChanged;   // ★0.13.36：提前算（提前落内存后这里会恒 false）
-                settings.backend = 'cf';
-                settings.cfUrl = root;
-                settings.cfKey = key;
-                settings.cfName = String(__csCfNameFromCfg || settings.cfName || u0.host || '').trim().slice(0, 64) || u0.host;
-                settings.lastConnectAt = Date.now();
-                saveSettingsDebounced();
-                __csUpsertSlot('cf:' + root, settings.cfName, key);
-                try { __csSyncBackendRows(); } catch { }
-                if (changed) { try { csClearCaches(); csSwitchBackendReset(); } catch { } }
-                __refreshCurRepoLine();
-                try { toastr.success('✅ 已连接自建后端：' + (settings.cfName || u0.host)); } catch { }
-            } catch (e) {
-                // ★0.13.36（P2 修复的配套）：失败若发生在"提前落内存"之后 ⇒ 回滚到开工前那份配置
-                try { if (__cfPrevCfg) { settings.backend = __cfPrevCfg.backend; settings.cfUrl = __cfPrevCfg.cfUrl; settings.cfKey = __cfPrevCfg.cfKey; } } catch { }
-                write('❌ 连接失败：' + ((e && e.message) || e));
-                if (e && e.csDiag) {
-                    const d = e.csDiag;
-                    console.log('[chat-sync 连接诊断]', d);
-                    append(`\n\n📋 诊断信息（复制发给开发者）：\n请求地址: ${d.url}\nHTTP ${d.status} ${d.statusText || ''}\n平台判定: ${d.server}\n访问码长度: ${d.tokenLen}（首 ${d.tokenHead}… 尾 ${d.tokenTail}）\n响应: ${d.body}`);
+                if (!current()) return;
+                let summary = '已连接 Cloudflare';
+                if (Number.isSafeInteger(j.files) && Number.isSafeInteger(j.bytes)) summary += ' · 云端共 ' + j.files + ' 个文件（' + __fmtBytes(j.bytes) + '）';
+                // 用独立只读实例盘点，连接验证期间不改变其他同步任务的目标。
+                if (!recheck) {
+                    const reader = createCFBackend({ settings: { cfKey: key }, getCfRoot: () => root, encPath: p => p.split('/').map(encodeURIComponent).join('/') });
+                    const dirs = ['sync','config-sync/connections/openai','config-sync/themes','config-sync/regex','config-sync/user/personas'];
+                    const labels = ['角色','预设','主题','全局正则','人设'];
+                    for (const [i,dir] of dirs.entries()) {
+                        if (!current()) return;
+                        let n = '暂时无法读取';
+                        try { n = (await reader.listEntries(dir)).filter(x => x.type === (i ? 'file' : 'dir')).length; } catch {}
+                        summary += '\n' + labels[i] + ' · ' + n;
+                    }
                 }
+                if (!current()) return;
+                if (!recheck) {
+                    settings.backend = 'cf';
+                    settings.cfUrl = root;
+                    settings.cfKey = key;
+                    settings.cfName = String(__csCfNameFromCfg || (savedRoot === root && settings.cfName) || url.host).trim().slice(0,64) || url.host;
+                    settings.lastConnectAt = Date.now();
+                    saveSettingsDebounced();
+                    __csUpsertSlot('cf:' + root, settings.cfName, key);
+                    if (changed) { try { csClearCaches(); csSwitchBackendReset(); } catch {} }
+                    __refreshCurRepoLine();
+                }
+                CFBackend.resetCapabilities();
+                CFBackend.captureCapabilities(r, j, root);
+                renderCloudStatus();
+                if (!CFBackend.capabilities.version && (!CFBackend.supportsCreateOnly() || !CFBackend.supportsAtomicDelete())) {
+                    renderCloudStatus('已连接，暂时无法确认保护功能', '请核对原站点的固定地址。如果重新检测仍无结果，请让搭建者检查云端版本。先不用重新部署。', '#da993e');
+                }
+                out.textContent = summary;
+                advice = '';
+                const ready = CFBackend.supportsCreateOnly() && CFBackend.supportsAtomicDelete();
+                if (ready) toastr.success(recheck ? '检测通过，可以手动重试之前的操作。' : '已连接 Cloudflare，云端保护已就绪。');
+                else toastr.warning(CFBackend.capabilities.version ? '云端服务需要更新，请在「连接配置」查看步骤。' : '保护功能尚未确认，请查看「连接配置」。');
+            } catch { /* 不展示访问码、服务器原文或请求地址 */ }
+            finally {
+                checkingCloud = false;
+                buttons.forEach(b => b.disabled = false);
+                if (advice && current()) {
+                    renderCloudStatus('暂未完成检测', advice, '#da993e');
+                    out.textContent = advice;
+                }
+                else if (advice) renderCloudStatus();
             }
         }
         window.__csCfConnect = __csCfConnect;
@@ -1652,6 +1716,8 @@ export function createPanelUi(deps) {
                 if (!key) { toastr.error('请填访问码（部署脚本给你的那串）'); return; }
                 let host = ''; try { host = new URL(root).host; } catch { }
                 settings.backend = 'cf'; settings.cfUrl = root; settings.cfKey = key;
+                CFBackend.resetCapabilities();
+                cloudEdited();
                 settings.cfName = String(__csCfNameFromCfg || settings.cfName || host || '').slice(0, 64) || host;
                 __csUpsertSlot('cf:' + root, settings.cfName, key);
                 try { __csSyncBackendRows(); } catch { }
@@ -2663,10 +2729,12 @@ export function createPanelUi(deps) {
                     const ui = document.getElementById('cs_cf_url'); if (ui) ui.value = settings.cfUrl;
                     const ki = document.getElementById('cs_cf_key'); if (ki) ki.value = settings.cfKey;
                     try { __csSyncBackendRows(); } catch { }
+                    CFBackend.resetCapabilities();
+                    cloudEdited();
                     if (!wasCF || prevRoot !== String(settings.cfUrl)) { try { csClearCaches(); csSwitchBackendReset(); } catch { } }
                     __refreshCurRepoLine();
                     autoConnectIfConfigured();
-                    toastr.success('已切换后端：' + (settings.cfName || settings.cfUrl));
+                    toastr.success('已切换云端服务：' + (settings.cfName || settings.cfUrl));
                     return;
                 }
                 const [o, r] = String(sl.repo || '').split('/');

@@ -1,23 +1,23 @@
 // 角色卡 + 绑定世界书 + 聊天同步编排适配器（含大卡分块、版本化不可变发布/恢复、整包与选中导入、TT 原生导入、单聊/全角色编排）
 // 完整保留关口①（15 轮）与关口②（21 轮）独立审计验收通过的全部并发、恢复与防污染保护机制。
 
-import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.3';
+import { SyncError, classifyError, recordDiag } from '../shared/errors.js?b=0.15.4';
 import {
     gitBlobSha,  jsonStableString, stripCardRuntime as __csStripCardRuntime,
-} from '../shared/codec.js?b=0.15.3';
-import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.3';
-import { manifestPathOf } from '../core/chat-storage.js?b=0.15.3';
+} from '../shared/codec.js?b=0.15.4';
+import { EXTENSION_NAME as extensionName, PLUGIN_VERSION } from '../shared/state.js?b=0.15.4';
+import { manifestPathOf } from '../core/chat-storage.js?b=0.15.4';
 import {
     localChatDigest, parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, classifyChatDiff, __csAdoptCloudGreeting,
     decideImportMerge, mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from '../core/chat-merge.js?b=0.15.3';
+} from '../core/chat-merge.js?b=0.15.4';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, entryPath as __entryPath,
     cardFileOf as __cardFileOf, entryOf as __entryOf, cardShaOfB64 as __cardShaOfB64,
-} from '../core/card-identity.js?b=0.15.3';
-import { csMapLimit } from '../core/sync-engine.js?b=0.15.3';
-import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.3';
+} from '../core/card-identity.js?b=0.15.4';
+import { csMapLimit } from '../core/sync-engine.js?b=0.15.4';
+import { isBatchFallbackableError, isBatchAmbiguousError } from '../transport/github-batch.js?b=0.15.4';
 
 export const CARD_CHUNK_CHARS = 640 * 1024; // base64 字符数/块(API body 限额内，非 GitHub 单文件上限)
 export const GITHUB_CARD_SINGLE_MAX_BYTES = 16 * 1024 * 1024; // GitHub 单文件原始二进制上限（16 MiB）

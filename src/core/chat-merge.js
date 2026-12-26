@@ -1,7 +1,7 @@
 // st-chat-sync / src/core/chat-merge.js
 // Pure floor-level & tail-swipe chat merge engine (zero DOM / Popup / fetch dependency).
 
-import { jsonStableString, sha1Text } from '../shared/codec.js?b=0.15.3';
+import { jsonStableString, sha1Text } from '../shared/codec.js?b=0.15.4';
 
 // Compare all host message fields and metadata, excluding regenerated header times.
 export async function localChatDigest(text) {

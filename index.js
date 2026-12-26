@@ -3,70 +3,70 @@
 // 云端：Gitee Contents API（浏览器直连，CORS 已实测放行）
 
 import { extension_settings, getContext } from '../../../extensions.js';
-import { createSelfUpdater } from './self-update.js?b=0.15.3';
-import { DIAG_MAX, SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, formatDiagReport, getNetStats, resetNetStats } from './src/shared/errors.js?b=0.15.3';
+import { createSelfUpdater } from './self-update.js?b=0.15.4';
+import { DIAG_MAX, SyncError, classifyError, recordDiag, getDiagLog, clearDiagLog, formatDiagReport, getNetStats, resetNetStats } from './src/shared/errors.js?b=0.15.4';
 import {
     b64Encode, b64Decode, bytesToB64 as __csBytesToB64,
     sha1Bytes, sha1Text, gitBlobSha, jsonStableString,
     safeName as __safeName, stripCardRuntime as __csStripCardRuntime,
     csCfgEncode, csCfgDecode,
-} from './src/shared/codec.js?b=0.15.3';
+} from './src/shared/codec.js?b=0.15.4';
 import {
     EXTENSION_NAME as extensionName, PLUGIN_VERSION, DEFAULT_SETTINGS, CONFIG_KEEP_KEYS,
     CS_CF_ADDR_FIXED_EXAMPLE, CS_CF_DEPLOY_CMD_WIN, CS_CF_DEPLOY_CMD_SH, initSettings,
-} from './src/shared/state.js?b=0.15.3';
-import { createTransport, __csCfApiMsg, __csCfWriteRetryable } from './src/transport/interface.js?b=0.15.3';
+} from './src/shared/state.js?b=0.15.4';
+import { createTransport, __csCfApiMsg, __csCfWriteRetryable } from './src/transport/interface.js?b=0.15.4';
 import {
     SEG_MIN_MSGS, SEG_TARGET_BYTES,
     manifestPathOf, __csChatStemOf, isChatInternalFileName, classifyChatCloudFile, chatFileBelongsToStem,
     partFileName, splitChatSegmentsBySize, assembleChatText,
     cloudChatLocation, parseCloudChatManifest, parseDeletingChatManifest, planPartialDownload, createChatStorage,
-} from './src/core/chat-storage.js?b=0.15.3';
+} from './src/core/chat-storage.js?b=0.15.4';
 import {
     parseJsonlMessages, parseHeader, ensureChatJsonlHeader, serializeChatJsonl,
     __csFloorCount, messageSignature, __csBranchSet, __csBranchMergeInfo, sameMessageSequence,
     __classifyChatDiffCore, classifyChatDiff, __csAdoptCloudGreeting, decideImportMerge,
     mergeOpenChatTail, buildCloudUploadText, buildBranchMergedTailMsg,
-} from './src/core/chat-merge.js?b=0.15.3';
+} from './src/core/chat-merge.js?b=0.15.4';
 import {
     stemOf as __stemOf, cardIdGen as __cardIdGen, cardsPath as __cardsPath,
     entryPath as __entryPath, cardFileOf as __cardFileOf, entryOf as __entryOf,
     entryCloudSha as __entryCloudSha, cardKeyLocal as __cardKeyLocal,
     cardKeyCloud as __cardKeyCloud, cardShaOfB64 as __cardShaOfB64,
     createCardIdentity,
-} from './src/core/card-identity.js?b=0.15.3';
+} from './src/core/card-identity.js?b=0.15.4';
 import {
     UPLOAD_CONCURRENCY, CS_CF_WRITE_CONCURRENCY, csMapLimit,
     createIssueCollector, createSyncEngine,
-} from './src/core/sync-engine.js?b=0.15.3';
+} from './src/core/sync-engine.js?b=0.15.4';
 import {
     __csCaseFileKey, __csValidateNativeWorldbookData, __csValidateNativeWorldbookText,
     __csWorldContentMatchesExpected, createHostWorldbookIO, createWorldbookAdapter, skipLocalWorldbook,
-} from './src/adapters/worldbook.js?b=0.15.3';
+} from './src/adapters/worldbook.js?b=0.15.4';
 import {
     CONFLICT_OVERWRITE, CONFLICT_SAVE_ELSEWHERE, CONFLICT_CANCEL,
     __csCloudChatRevision, __csVerbOf, __csSetStatus, setStatus, createDialogsUi,
-} from './src/ui/dialogs.js?b=0.15.3';
-import { createBranchHudUi } from './src/ui/branch-hud.js?b=0.15.3';
-import { CS_FA_ICONS, __csSvgIcon, createFloatBallUi } from './src/ui/float-ball.js?b=0.15.3';
-import { createPanelUi } from './src/ui/panel.js?b=0.15.3';
+} from './src/ui/dialogs.js?b=0.15.4';
+import { createBranchHudUi } from './src/ui/branch-hud.js?b=0.15.4';
+import { CS_FA_ICONS, __csSvgIcon, createFloatBallUi } from './src/ui/float-ball.js?b=0.15.4';
+import { createPanelUi } from './src/ui/panel.js?b=0.15.4';
 import {
     FULL_ARCHIVE_LATEST, localStamp as __csLocalStamp, csArchiveFeedMeta,
     fullArchiveFp as __fullArchiveFp, fullArchiveRetryable as __fullArchiveRetryable,
     createArchiveBundleAdapter,
-} from './src/adapters/archive-bundle.js?b=0.15.3';
+} from './src/adapters/archive-bundle.js?b=0.15.4';
 import {
     humanBytes, parseSizeStr, fmtPrevText as __fmtPrevText, previewAfterContent,
     createCleanerAdapter,
-} from './src/adapters/cleaner.js?b=0.15.3';
-import { CARD_CHUNK_CHARS, GITHUB_CARD_SINGLE_MAX_BYTES, decodedBase64ByteLength, createCharChatAdapter } from './src/adapters/char-chat.js?b=0.15.3';
+} from './src/adapters/cleaner.js?b=0.15.4';
+import { CARD_CHUNK_CHARS, GITHUB_CARD_SINGLE_MAX_BYTES, decodedBase64ByteLength, createCharChatAdapter } from './src/adapters/char-chat.js?b=0.15.4';
 import {
     CONN_PRESET_GROUPS, CONN_NAME_KEY, CONN_SENSITIVE_FIELDS,
     THEME_CLOUD_DIR, REGEX_CLOUD_DIR, USER_CLOUD_DIR,
     EXT_MANIFEST_PATH, EXT_CONFIGS_DIR, EXT_BUNDLES_DIR, TH_SCRIPTS_DIR, API_CLOUD_DIR,
     CONFIG_CHUNK_MAX, _connPresetVisible, stripPresetSensitiveFields, uniqueCfgName,
     applyPersonaRemoval, __extSafeConfig, parseCfgItem, createConfigItemsAdapter,
-} from './src/adapters/config-items.js?b=0.15.3';
+} from './src/adapters/config-items.js?b=0.15.4';
 import { eventSource, event_types, saveSettingsDebounced, saveSettings, saveCharacterDebounced, displayPastChats, openCharacterChat, getRequestHeaders, getCharacters, select_selected_character, setCharacterId, reloadCurrentChat, doNewChat, deleteCharacter, chat_metadata, saveMetadata, scrollChatToBottom, settings as stSettings } from '../../../../script.js';
 // 0.12.23 旧版酒馆兼容(1.13/1.14看不到插件的真凶): importCharacterChat/redisplayChat 在1.14未导出/不存在——
 // 顶层命名导入会让模块链接失败、整个插件静默消失。改命名空间导入+运行时探测降级：旧版能加载，功能优雅降级
@@ -1104,7 +1104,7 @@ function __panelUi() {
             CS_FLOAT_PAGES,
             csBase: __csBase,
             csCfRoot: __csCfRoot,
-            csIsCF,
+            csIsCF, CFBackend,
             csConfigured,
             csPlatformName,
             csBackendLabel,
